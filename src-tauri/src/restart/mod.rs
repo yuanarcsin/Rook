@@ -15,7 +15,7 @@
 //! 语义要点（docs/03 §5–§7）：
 //!
 //! - `restart.mode`：`on-failure` 下退出码 0 = clean exit → stopped；
-//!   `always` 下 clean exit 也重启但不计失败；`never` 下任何退出都 paused；
+//!   `always` 下 clean exit 也重启但不计失败；`never` 正常结束即完成，失败暂停；
 //! - `pause_on_exit_codes` 命中 → paused(needs_human)，不重启、不计失败；
 //! - `max_consecutive_failures`（0 = 不熔断）达到 → paused(crash_loop)；
 //! - 稳定运行 `stable_after_ms` → 清零 `consecutive_failures`；

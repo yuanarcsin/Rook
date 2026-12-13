@@ -5,26 +5,28 @@
 //! - 冲突检测先于任何修改：revision 与磁盘不一致时**绝不写文件**；
 //! - 内容先写同目录临时文件，再以该临时文件为 `--config` 走完整 [`super::load`]
 //!   （结构错误不落盘），成功后才 `sync_all` + `rename` 原子替换；
-//! - 生成的内容与磁盘字节相同 → no-op，避免"没改也触发重载"。
+//! - v3 内容与磁盘字节相同 → no-op，避免"没改也触发重载"。
 //!
 //! 与 [`super::editor`] 的区别：这里不接收整份文本，只接收结构化草稿，写回时用
 //! `toml_edit` **只改草稿涉及的值**，保留其他字段、键顺序、注释与格式。改标量前
 //! 先搬运旧的 `Decor`，否则行内注释会被静默清空（见
-//! `docs/research/spike-s6-toml-edit.md` §3.2）。与默认值相同的字段不写回，
-//! 因此"取出草稿原样保存"是逐字节 no-op。
+//! `docs/research/spike-s6-toml-edit.md` §3.2）。缺省值通常不补写，显式保存旧配置
+//! 会升到 v3，默认夜间策略会规范为省略。
 //!
 //! 路径只由调用方（Engine，来自启动时的配置路径解析）传入，本模块不接受前端路径。
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::fs;
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
-use toml_edit::{Array, ArrayOfTables, DocumentMut, InlineTable, Item, Table, Value};
+use toml_edit::{Array, ArrayOfTables, DocumentMut, InlineTable, Item, Table, TableLike, Value};
 
 use super::SaveOutcome;
-use super::editor::{self, EditorError};
+use super::editor::{self, EditorError, write_scalar};
+use super::model::DEFAULT_PHASE_TIMEOUT_MS;
+use super::{NightPolicy, TaskKind, TriggerKind, WorkflowCanvasDraft, migrate};
 
 // ---------------------------------------------------------------- 草稿 DTO
 
@@ -35,11 +37,17 @@ use super::editor::{self, EditorError};
 /// `stop.method` / `logs.rotation` / `logs.encoding`），非法取值由落盘前的
 /// 完整校验拒绝，错误信息带期望取值。
 ///
-/// 缺省字段按文档默认值填充：草稿里的"默认值"表示"文件里不写这个键"，
-/// 因此取出草稿原样保存不会往文件里塞默认值。
+/// 缺省字段按文档默认值填充，保存不向文件补写缺省值。
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
 pub struct TaskDraft {
+    pub kind: String,
+    pub night_policy: String,
+    pub trigger_kind: String,
+    pub trigger_task: Option<String>,
+    pub trigger_event: Option<String>,
+    pub requires_ready: Option<String>,
+    pub job: Option<TaskDraftJob>,
     /// 任务 id（必填，不可变；用于定位现有 `[[tasks]]`，找不到则新建）。
     pub id: String,
     pub name: String,
@@ -61,6 +69,16 @@ pub struct TaskDraft {
     pub stop: TaskDraftStop,
     pub logs: TaskDraftLogs,
     pub power: TaskDraftPower,
+}
+
+/// `[tasks.job]` 的动作与处置时限。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TaskDraftJob {
+    pub precheck: String,
+    pub steps: Vec<String>,
+    pub verify: String,
+    pub phase_timeout_ms: u64,
 }
 
 /// `[tasks.health]`
@@ -133,6 +151,13 @@ pub struct TaskDraftPower {
 impl Default for TaskDraft {
     fn default() -> Self {
         Self {
+            kind: TaskKind::Service.as_str().to_owned(),
+            night_policy: NightPolicy::Keep.as_str().to_owned(),
+            trigger_kind: TriggerKind::Manual.as_str().to_owned(),
+            trigger_task: None,
+            trigger_event: None,
+            requires_ready: None,
+            job: None,
             id: String::new(),
             name: String::new(),
             enabled: true,
@@ -151,6 +176,22 @@ impl Default for TaskDraft {
             stop: TaskDraftStop::default(),
             logs: TaskDraftLogs::default(),
             power: TaskDraftPower::default(),
+        }
+    }
+}
+
+impl TaskDraft {
+    pub fn job_default() -> Self {
+        Self {
+            kind: TaskKind::Job.as_str().to_owned(),
+            night_policy: NightPolicy::Defer.as_str().to_owned(),
+            job: Some(TaskDraftJob {
+                precheck: "precheck".to_owned(),
+                steps: vec!["main".to_owned()],
+                verify: "verify".to_owned(),
+                phase_timeout_ms: DEFAULT_PHASE_TIMEOUT_MS,
+            }),
+            ..Self::default()
         }
     }
 }
@@ -335,8 +376,7 @@ impl From<EditorError> for DraftError {
 
 /// 读取 `id` 对应任务的结构化草稿。
 ///
-/// 值来自文件原文（不做路径展开、不补默认值的字面量）：缺省字段填文档默认值，
-/// 因此把返回的草稿原样交给 [`save_task_draft`] 不会产生任何字节变化。
+/// 值来自文件原文（不做路径展开、不补默认值的字面量），缺省字段填文档默认值。
 pub fn get_task_draft(path: &Path, id: &str) -> Result<TaskDraft, DraftError> {
     let bytes = fs::read(path).map_err(|error| read_error(path, error))?;
     let text = String::from_utf8(bytes).map_err(|error| {
@@ -403,10 +443,178 @@ fn find_task<'a>(doc: &'a DocumentMut, id: &str) -> Result<Option<&'a Table>, Dr
 
 // ---------------------------------------------------------------- 保存草稿
 
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WorkflowDraft {
+    pub trigger_kind: String,
+    pub trigger_task: Option<String>,
+    pub trigger_event: Option<String>,
+    pub requires_ready: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WorkflowCanvasUpdate {
+    pub task_id: String,
+    pub draft: WorkflowDraft,
+}
+
+/// 保存现有任务的编排关系，复用配置加载器的关系校验。
+pub fn save_workflow(
+    path: &Path,
+    task_id: &str,
+    draft: &WorkflowDraft,
+    expected_revision: &str,
+    data_dir: Option<&Path>,
+) -> Result<SaveOutcome, EditorError> {
+    save_workflow_changes(path, None, &[(task_id, draft)], expected_revision, data_dir)
+}
+
+/// 在同一次配置写入中保存画布及所有编排变更。
+pub fn save_workflow_canvas(
+    path: &Path,
+    canvas: &WorkflowCanvasDraft,
+    updates: &[WorkflowCanvasUpdate],
+    expected_revision: &str,
+    data_dir: Option<&Path>,
+) -> Result<SaveOutcome, EditorError> {
+    let updates = updates
+        .iter()
+        .map(|update| (update.task_id.as_str(), &update.draft))
+        .collect::<Vec<_>>();
+    save_workflow_changes(path, Some(canvas), &updates, expected_revision, data_dir)
+}
+
+fn save_workflow_changes(
+    path: &Path,
+    canvas: Option<&WorkflowCanvasDraft>,
+    updates: &[(&str, &WorkflowDraft)],
+    expected_revision: &str,
+    data_dir: Option<&Path>,
+) -> Result<SaveOutcome, EditorError> {
+    let updated_ids: BTreeSet<_> = updates.iter().map(|(id, _)| *id).collect();
+    editor::edit_document(
+        path,
+        expected_revision,
+        data_dir,
+        |doc| {
+            if updated_ids.len() != updates.len() {
+                return Err(workflow_edit_error(path, "编排变更包含重复的任务"));
+            }
+            if let Some(canvas) = canvas {
+                write_workflow_canvas(doc, canvas, path)?;
+            }
+            for (task_id, draft) in updates {
+                let table = workflow_task_table(doc, task_id)
+                    .ok_or_else(|| workflow_edit_error(path, format!("找不到任务 {task_id}")))?;
+                if table.contains_key("trigger")
+                    || draft.trigger_kind != TriggerKind::Manual.as_str()
+                {
+                    write_job_trigger(
+                        table,
+                        &draft.trigger_kind,
+                        draft.trigger_task.as_deref(),
+                        draft.trigger_event.as_deref(),
+                    );
+                }
+                set_optional(table, "requires_ready", draft.requires_ready.as_deref());
+            }
+            Ok(())
+        },
+        |loaded| {
+            if let Some(issue) = loaded.errors().find(|issue| {
+                issue
+                    .task_id
+                    .as_deref()
+                    .is_some_and(|id| updated_ids.contains(id))
+                    && (issue.path.ends_with(".trigger.type")
+                        || issue.path.ends_with(".trigger.task")
+                        || issue.path.ends_with(".trigger.event")
+                        || issue.path.ends_with(".requires_ready"))
+            }) {
+                return Err(EditorError::Parse {
+                    path: path.to_path_buf(),
+                    message: issue.message.clone(),
+                    line: issue.line,
+                    col: issue.col,
+                });
+            }
+            Ok(())
+        },
+    )
+}
+
+fn workflow_task_table<'a>(doc: &'a mut DocumentMut, id: &str) -> Option<&'a mut dyn TableLike> {
+    let matches_id =
+        |table: &dyn TableLike| table.get("id").and_then(Item::as_str).map(str::trim) == Some(id);
+    match doc.get_mut("tasks") {
+        Some(Item::ArrayOfTables(tasks)) => tasks
+            .iter_mut()
+            .find(|table| matches_id(*table))
+            .map(|table| table as &mut dyn TableLike),
+        Some(Item::Value(Value::Array(tasks))) => tasks
+            .iter_mut()
+            .filter_map(Value::as_inline_table_mut)
+            .find(|table| matches_id(*table))
+            .map(|table| table as &mut dyn TableLike),
+        _ => None,
+    }
+}
+
+fn write_workflow_canvas(
+    doc: &mut DocumentMut,
+    canvas: &WorkflowCanvasDraft,
+    path: &Path,
+) -> Result<(), EditorError> {
+    let table = doc
+        .entry("workflow_canvas")
+        .or_insert(Item::Table(Table::new()))
+        .as_table_like_mut()
+        .ok_or_else(|| workflow_edit_error(path, "workflow_canvas 必须是配置表"))?;
+    if canvas.nodes.is_empty() && !table.contains_key("nodes") {
+        return Ok(());
+    }
+    let nodes = table
+        .entry("nodes")
+        .or_insert(Item::Value(Value::InlineTable(InlineTable::new())))
+        .as_table_like_mut()
+        .ok_or_else(|| workflow_edit_error(path, "workflow_canvas.nodes 必须是配置表"))?;
+    let removed = nodes
+        .iter()
+        .filter(|(id, _)| !canvas.nodes.contains_key(*id))
+        .map(|(id, _)| id.to_owned())
+        .collect::<Vec<_>>();
+    for id in removed {
+        nodes.remove(&id);
+    }
+    for (id, new_position) in &canvas.nodes {
+        let position = nodes
+            .entry(id)
+            .or_insert(Item::Value(Value::InlineTable(InlineTable::new())))
+            .as_table_like_mut()
+            .ok_or_else(|| workflow_edit_error(path, format!("画布节点 {id} 必须是配置表")))?;
+        for (axis, coordinate) in [("x", new_position.x), ("y", new_position.y)] {
+            if position.get(axis).and_then(Item::as_integer) != Some(coordinate) {
+                write_scalar(position, axis, Value::from(coordinate));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn workflow_edit_error(path: &Path, message: impl Into<String>) -> EditorError {
+    EditorError::Parse {
+        path: path.to_path_buf(),
+        message: message.into(),
+        line: None,
+        col: None,
+    }
+}
+
 /// 按草稿写入配置：只改草稿涉及的值，保留其他字段、注释与格式。
 ///
 /// - `expected_revision` 与磁盘当前 revision 不一致 → [`DraftError::Conflict`]，不写盘；
-/// - 生成的内容与磁盘字节相同 → `changed = false`，不写盘、不触发重载；
+/// - v3 内容与磁盘字节相同 → `changed = false`，不写盘、不触发重载；
 /// - 结构错误（含草稿里的非法取值）→ [`DraftError::Validate`]，不写盘；
 /// - 成功 → 临时文件校验后原子替换，返回新 revision 与本次内容的问题列表。
 ///
@@ -500,7 +708,7 @@ fn commit(
     data_dir: Option<&Path>,
 ) -> Result<SaveOutcome, DraftError> {
     let rendered = doc.to_string();
-    if rendered.as_bytes() == bytes.as_slice() {
+    if rendered.as_bytes() == bytes.as_slice() && migrate::legacy_version(&doc).is_none() {
         return Ok(SaveOutcome {
             revision: editor::revision_of(&bytes),
             changed: false,
@@ -561,13 +769,20 @@ fn task_index(doc: &DocumentMut, id: &str) -> Result<Option<usize>, DraftError> 
 
 /// 把草稿写进任务表：只改有差异的字段，与默认值相同的字段不落盘。
 fn apply_draft(table: &mut Table, draft: &TaskDraft) {
+    let is_job = draft.kind == TaskKind::Job.as_str();
+    set_str(table, "kind", &draft.kind, Some(TaskKind::Service.as_str()));
+    apply_job_fields(table, draft, is_job);
     set_str(table, "id", &draft.id, None);
     set_str(table, "name", &draft.name, None);
     set_bool(table, "enabled", draft.enabled, true);
     set_str(table, "command", &draft.command, None);
     set_strings(table, "args", &draft.args);
     set_str(table, "working_dir", &draft.working_dir, None);
-    set_bool(table, "auto_start", draft.auto_start, false);
+    if is_job {
+        table.remove("auto_start");
+    } else {
+        set_bool(table, "auto_start", draft.auto_start, false);
+    }
     set_bool(table, "elevated", draft.elevated, false);
     set_bool(table, "notify", draft.notify, true);
     set_env(table, "env", &draft.env);
@@ -617,48 +832,11 @@ fn apply_draft(table: &mut Table, draft: &TaskDraft) {
         );
     });
 
-    with_sub_table(table, "restart", |restart| {
-        set_str(
-            restart,
-            "mode",
-            &draft.restart.mode,
-            Some(super::RestartMode::OnFailure.as_str()),
-        );
-        set_int(
-            restart,
-            "initial_delay_ms",
-            draft.restart.initial_delay_ms,
-            3000,
-        );
-        set_int(restart, "max_delay_ms", draft.restart.max_delay_ms, 60_000);
-        set_float(restart, "multiplier", draft.restart.multiplier, 2.0);
-        set_float(restart, "jitter", draft.restart.jitter, 0.2);
-        set_int(
-            restart,
-            "max_consecutive_failures",
-            u64::from(draft.restart.max_consecutive_failures),
-            5,
-        );
-        set_ints(
-            restart,
-            "pause_on_exit_codes",
-            &draft.restart.pause_on_exit_codes,
-            &[],
-        );
-        set_int(
-            restart,
-            "stable_after_ms",
-            draft.restart.stable_after_ms,
-            60_000,
-        );
-        set_int(restart, "window_ms", draft.restart.window_ms, 600_000);
-        set_int(
-            restart,
-            "max_starts_in_window",
-            u64::from(draft.restart.max_starts_in_window),
-            6,
-        );
-    });
+    if is_job {
+        table.remove("restart");
+    } else {
+        apply_restart(table, &draft.restart);
+    }
 
     with_sub_table(table, "stop", |stop| {
         set_str(
@@ -695,9 +873,119 @@ fn apply_draft(table: &mut Table, draft: &TaskDraft) {
     });
 }
 
+fn apply_restart(table: &mut Table, draft: &TaskDraftRestart) {
+    with_sub_table(table, "restart", |restart| {
+        set_str(
+            restart,
+            "mode",
+            &draft.mode,
+            Some(super::RestartMode::OnFailure.as_str()),
+        );
+        set_int(restart, "initial_delay_ms", draft.initial_delay_ms, 3000);
+        set_int(restart, "max_delay_ms", draft.max_delay_ms, 60_000);
+        set_float(restart, "multiplier", draft.multiplier, 2.0);
+        set_float(restart, "jitter", draft.jitter, 0.2);
+        set_int(
+            restart,
+            "max_consecutive_failures",
+            u64::from(draft.max_consecutive_failures),
+            5,
+        );
+        set_ints(
+            restart,
+            "pause_on_exit_codes",
+            &draft.pause_on_exit_codes,
+            &[],
+        );
+        set_int(restart, "stable_after_ms", draft.stable_after_ms, 60_000);
+        set_int(restart, "window_ms", draft.window_ms, 600_000);
+        set_int(
+            restart,
+            "max_starts_in_window",
+            u64::from(draft.max_starts_in_window),
+            6,
+        );
+    });
+}
+
+fn apply_job_fields(table: &mut Table, draft: &TaskDraft, is_job: bool) {
+    if draft.night_policy == default_night_policy(is_job).as_str() {
+        table.remove("night_policy");
+    } else {
+        set_str(table, "night_policy", &draft.night_policy, None);
+    }
+    if !is_job {
+        table.remove("trigger");
+        table.remove("job");
+        set_optional(table, "requires_ready", draft.requires_ready.as_deref());
+        return;
+    }
+
+    write_job_trigger(
+        table,
+        &draft.trigger_kind,
+        draft.trigger_task.as_deref(),
+        draft.trigger_event.as_deref(),
+    );
+    set_optional(table, "requires_ready", draft.requires_ready.as_deref());
+
+    if let Some(job) = &draft.job {
+        with_sub_table(table, "job", |actions| apply_job_actions(actions, job));
+    } else {
+        table.remove("job");
+    }
+}
+
+fn write_job_trigger(
+    table: &mut dyn TableLike,
+    kind: &str,
+    task: Option<&str>,
+    event: Option<&str>,
+) {
+    let service_success = kind == TriggerKind::AfterServiceSuccess.as_str();
+    let upstream = task.filter(|_| service_success || kind == TriggerKind::AfterSuccess.as_str());
+    let event = event.filter(|_| service_success);
+    if table.get("trigger").and_then(Item::as_table_like).is_none() {
+        let mut trigger = InlineTable::new();
+        trigger.insert("type", Value::from(kind));
+        if let Some(upstream) = upstream {
+            trigger.insert("task", Value::from(upstream));
+        }
+        if let Some(event) = event {
+            trigger.insert("event", Value::from(event));
+        }
+        trigger.fmt();
+        write_scalar(table, "trigger", Value::InlineTable(trigger));
+    } else if let Some(trigger) = table.get_mut("trigger").and_then(Item::as_table_like_mut) {
+        set_str(trigger, "type", kind, None);
+        set_optional(trigger, "task", upstream);
+        set_optional(trigger, "event", event);
+    }
+}
+
+fn apply_job_actions(table: &mut dyn TableLike, job: &TaskDraftJob) {
+    set_str(table, "precheck", &job.precheck, None);
+    set_strings(table, "steps", &job.steps);
+    set_str(table, "verify", &job.verify, None);
+    set_int(
+        table,
+        "phase_timeout_ms",
+        job.phase_timeout_ms,
+        DEFAULT_PHASE_TIMEOUT_MS,
+    );
+}
+
+fn default_night_policy(is_job: bool) -> NightPolicy {
+    if is_job {
+        NightPolicy::Defer
+    } else {
+        NightPolicy::Keep
+    }
+}
+
 /// 在子表上执行 `edit`；子表原本不存在且最终没写入任何字段时不留下空表。
-fn with_sub_table(table: &mut Table, key: &str, edit: impl FnOnce(&mut Table)) {
-    let created = table.get(key).map(|item| !item.is_table()).unwrap_or(true);
+fn with_sub_table(table: &mut Table, key: &str, edit: impl FnOnce(&mut dyn TableLike)) {
+    let created = table.get(key).and_then(Item::as_table_like).is_none();
     if created {
         let mut sub = Table::new();
         // 与任务自身的键值之间留空行，和文档示例一致。
@@ -705,7 +993,7 @@ fn with_sub_table(table: &mut Table, key: &str, edit: impl FnOnce(&mut Table)) {
         table.insert(key, Item::Table(sub));
     }
 
-    let empty = match table.get_mut(key).and_then(Item::as_table_mut) {
+    let empty = match table.get_mut(key).and_then(Item::as_table_like_mut) {
         Some(sub) => {
             edit(sub);
             sub.is_empty()
@@ -717,24 +1005,7 @@ fn with_sub_table(table: &mut Table, key: &str, edit: impl FnOnce(&mut Table)) {
     }
 }
 
-/// 写标量前先搬运旧的 `Decor`：`Table::insert` / 直接换 `Value` 都会清空行内注释。
-fn write_scalar(table: &mut Table, key: &str, value: Value) {
-    match table.get_mut(key) {
-        Some(item) => {
-            let decor = item.as_value().map(|old| old.decor().clone());
-            let mut next = value;
-            if let Some(decor) = decor {
-                *next.decor_mut() = decor;
-            }
-            *item = Item::Value(next);
-        }
-        None => {
-            table.insert(key, Item::Value(value));
-        }
-    }
-}
-
-fn set_str(table: &mut Table, key: &str, value: &str, default: Option<&str>) {
+fn set_str(table: &mut dyn TableLike, key: &str, value: &str, default: Option<&str>) {
     match table.get(key) {
         Some(item) if item.as_str() == Some(value) => {}
         Some(_) => write_scalar(table, key, Value::from(value)),
@@ -747,7 +1018,7 @@ fn set_str(table: &mut Table, key: &str, value: &str, default: Option<&str>) {
 }
 
 /// 可选字符串：`None` / 空串表示"不写这个键"，已有键会被删除（回到默认语义）。
-fn set_optional(table: &mut Table, key: &str, value: Option<&str>) {
+fn set_optional(table: &mut dyn TableLike, key: &str, value: Option<&str>) {
     match value.filter(|text| !text.trim().is_empty()) {
         Some(text) => set_str(table, key, text, None),
         None => {
@@ -756,7 +1027,7 @@ fn set_optional(table: &mut Table, key: &str, value: Option<&str>) {
     }
 }
 
-fn set_bool(table: &mut Table, key: &str, value: bool, default: bool) {
+fn set_bool(table: &mut dyn TableLike, key: &str, value: bool, default: bool) {
     match table.get(key) {
         Some(item) if item.as_bool() == Some(value) => {}
         Some(_) => write_scalar(table, key, Value::from(value)),
@@ -768,12 +1039,12 @@ fn set_bool(table: &mut Table, key: &str, value: bool, default: bool) {
     }
 }
 
-fn set_int(table: &mut Table, key: &str, value: u64, default: u64) {
+fn set_int(table: &mut dyn TableLike, key: &str, value: u64, default: u64) {
     set_int_with(table, key, value, Some(default));
 }
 
 /// 可选整数：`None` 表示不写该键（如 `power.resume_grace_ms` 继承全局）。
-fn set_optional_int(table: &mut Table, key: &str, value: Option<u64>) {
+fn set_optional_int(table: &mut dyn TableLike, key: &str, value: Option<u64>) {
     match value {
         Some(value) => set_int_with(table, key, value, None),
         None => {
@@ -783,7 +1054,7 @@ fn set_optional_int(table: &mut Table, key: &str, value: Option<u64>) {
 }
 
 /// `default = None` 表示"没有默认值"：键不存在时总要写入。
-fn set_int_with(table: &mut Table, key: &str, value: u64, default: Option<u64>) {
+fn set_int_with(table: &mut dyn TableLike, key: &str, value: u64, default: Option<u64>) {
     let value = i64::try_from(value).unwrap_or(i64::MAX);
     match table.get(key) {
         Some(item) if item.as_integer() == Some(value) => {}
@@ -798,7 +1069,7 @@ fn set_int_with(table: &mut Table, key: &str, value: u64, default: Option<u64>) 
     }
 }
 
-fn set_float(table: &mut Table, key: &str, value: f64, default: f64) {
+fn set_float(table: &mut dyn TableLike, key: &str, value: f64, default: f64) {
     let same = table.get(key).is_some_and(|item| {
         item.as_float() == Some(value) || item.as_integer().map(|int| int as f64) == Some(value)
     });
@@ -812,7 +1083,7 @@ fn set_float(table: &mut Table, key: &str, value: f64, default: f64) {
     }
 }
 
-fn set_strings(table: &mut Table, key: &str, values: &[String]) {
+fn set_strings(table: &mut dyn TableLike, key: &str, values: &[String]) {
     let same = match table.get(key) {
         Some(item) => match item.as_array() {
             Some(array) => {
@@ -842,7 +1113,7 @@ fn set_strings(table: &mut Table, key: &str, values: &[String]) {
     );
 }
 
-fn set_ints(table: &mut Table, key: &str, values: &[u32], default: &[u32]) {
+fn set_ints(table: &mut dyn TableLike, key: &str, values: &[u32], default: &[u32]) {
     let wanted: Vec<i64> = values.iter().map(|value| i64::from(*value)).collect();
     let same = match table.get(key) {
         Some(item) => match item.as_array() {
@@ -873,7 +1144,7 @@ fn set_ints(table: &mut Table, key: &str, values: &[u32], default: &[u32]) {
 
 /// 写入数组：长度不变时逐元素替换（保留每个元素的前缀/行内注释），
 /// 否则按原布局重建（多行数组保持一行一元素）。
-fn write_array(table: &mut Table, key: &str, values: Vec<Value>) {
+fn write_array(table: &mut dyn TableLike, key: &str, values: Vec<Value>) {
     let existing = table.get(key).and_then(Item::as_array);
     let multiline = existing
         .map(|array| array.to_string().contains('\n'))
@@ -959,26 +1230,26 @@ fn set_env(table: &mut Table, key: &str, env: &BTreeMap<String, String>) {
 
 // ---------------------------------------------------------------- 文件 → 草稿
 
-fn text_of(table: &Table, key: &str) -> Option<String> {
+fn text_of(table: &dyn TableLike, key: &str) -> Option<String> {
     table.get(key).and_then(Item::as_str).map(str::to_owned)
 }
 
-fn bool_of(table: &Table, key: &str) -> Option<bool> {
+fn bool_of(table: &dyn TableLike, key: &str) -> Option<bool> {
     table.get(key).and_then(Item::as_bool)
 }
 
-fn int_of(table: &Table, key: &str) -> Option<i64> {
+fn int_of(table: &dyn TableLike, key: &str) -> Option<i64> {
     table.get(key).and_then(Item::as_integer)
 }
 
-fn float_of(table: &Table, key: &str) -> Option<f64> {
+fn float_of(table: &dyn TableLike, key: &str) -> Option<f64> {
     table.get(key).and_then(|item| {
         item.as_float()
             .or_else(|| item.as_integer().map(|int| int as f64))
     })
 }
 
-fn strings_of(table: &Table, key: &str) -> Option<Vec<String>> {
+fn strings_of(table: &dyn TableLike, key: &str) -> Option<Vec<String>> {
     table.get(key).and_then(Item::as_array).map(|array| {
         array
             .iter()
@@ -988,7 +1259,7 @@ fn strings_of(table: &Table, key: &str) -> Option<Vec<String>> {
 }
 
 /// 整数列表：`200` 与 `[200]` 都接受（与加载层的 `de_opt_int_list` 一致）。
-fn ints_of(table: &Table, key: &str) -> Option<Vec<i64>> {
+fn ints_of(table: &dyn TableLike, key: &str) -> Option<Vec<i64>> {
     match table.get(key)? {
         item if item.is_integer() => item.as_integer().map(|value| vec![value]),
         item => item.as_array().map(|array| {
@@ -1018,7 +1289,46 @@ fn env_of(table: &Table, key: &str) -> Option<BTreeMap<String, String>> {
 
 fn draft_of(table: &Table) -> TaskDraft {
     let defaults = TaskDraft::default();
+    let kind = text_of(table, "kind").unwrap_or(defaults.kind);
+    let is_job = kind == TaskKind::Job.as_str();
+    let trigger = table.get("trigger").and_then(Item::as_table_like);
+    let trigger_text = |key| {
+        trigger
+            .and_then(|values| values.get(key))
+            .and_then(Item::as_str)
+            .map(str::to_owned)
+    };
+    let actions = table.get("job").and_then(Item::as_table_like);
+    let action = |key| actions.and_then(|values| values.get(key));
     TaskDraft {
+        kind,
+        night_policy: text_of(table, "night_policy")
+            .unwrap_or_else(|| default_night_policy(is_job).as_str().to_owned()),
+        trigger_kind: trigger_text("type").unwrap_or(defaults.trigger_kind),
+        trigger_task: is_job.then(|| trigger_text("task")).flatten(),
+        trigger_event: is_job.then(|| trigger_text("event")).flatten(),
+        requires_ready: text_of(table, "requires_ready"),
+        job: is_job.then(|| TaskDraftJob {
+            precheck: action("precheck")
+                .and_then(Item::as_str)
+                .unwrap_or_default()
+                .to_owned(),
+            steps: action("steps")
+                .and_then(Item::as_array)
+                .into_iter()
+                .flatten()
+                .filter_map(Value::as_str)
+                .map(str::to_owned)
+                .collect(),
+            verify: action("verify")
+                .and_then(Item::as_str)
+                .unwrap_or_default()
+                .to_owned(),
+            phase_timeout_ms: action("phase_timeout_ms")
+                .and_then(Item::as_integer)
+                .and_then(|value| u64::try_from(value).ok())
+                .unwrap_or(DEFAULT_PHASE_TIMEOUT_MS),
+        }),
         id: text_of(table, "id").unwrap_or_default(),
         name: text_of(table, "name").unwrap_or_default(),
         enabled: bool_of(table, "enabled").unwrap_or(defaults.enabled),
@@ -1044,8 +1354,8 @@ fn draft_of(table: &Table) -> TaskDraft {
     }
 }
 
-fn sub_table<'a>(table: &'a Table, key: &str) -> Option<&'a Table> {
-    table.get(key).and_then(Item::as_table)
+fn sub_table<'a>(table: &'a Table, key: &str) -> Option<&'a dyn TableLike> {
+    table.get(key).and_then(Item::as_table_like)
 }
 
 fn health_of(table: &Table, defaults: &TaskDraftHealth) -> TaskDraftHealth {
@@ -1234,7 +1544,7 @@ mod tests {
     fn fixture(exe: &str, root: &str) -> String {
         format!(
             r#"# 顶层注释：Rook
-version = 2
+version = 3
 
 # 第一个任务：网关
 [[tasks]]
@@ -1333,6 +1643,151 @@ enabled = false
         assert_eq!(outcome.revision, revision);
         assert_eq!(fx.read(), before, "文件必须逐字节不变");
         assert!(fx.temps().is_empty());
+    }
+
+    #[test]
+    fn job_draft_round_trip_preserves_comments_and_relations() {
+        let fx = new_fx();
+        let mut upstream = TaskDraft::job_default();
+        upstream.id = "source".to_owned();
+        upstream.name = "上游任务".to_owned();
+        upstream.command = fx.slash(&fx.exe);
+        upstream.working_dir = fx.slash(&fx.root);
+        assert!(
+            !fx.save(&upstream, &fx.revision())
+                .unwrap()
+                .issues
+                .iter()
+                .any(|issue| issue.severity == super::super::Severity::Error)
+        );
+
+        let mut draft = TaskDraft {
+            id: "report".to_owned(),
+            name: "日报".to_owned(),
+            trigger_kind: "after_success".to_owned(),
+            trigger_task: Some("source".to_owned()),
+            requires_ready: Some("alpha".to_owned()),
+            ..upstream
+        };
+        assert!(
+            !fx.save(&draft, &fx.revision())
+                .unwrap()
+                .issues
+                .iter()
+                .any(|issue| issue.severity == super::super::Severity::Error)
+        );
+        let saved = fx.read();
+        assert!(saved.contains("trigger = {"), "{saved}");
+        assert_eq!(fx.get("report").unwrap(), draft);
+        let (before_report, report) = saved.split_at(saved.find("id = \"report\"").unwrap());
+        let commented = before_report.to_owned()
+            + &report.replace("verify = \"verify\"", "verify = \"verify\" # 校验回执");
+        fs::write(&fx.path, &commented).unwrap();
+        assert!(!fx.save(&draft, &fx.revision()).unwrap().changed);
+        assert_eq!(fx.read(), commented);
+
+        draft.job.as_mut().unwrap().verify = "compare_totals".to_owned();
+        fx.save(&draft, &fx.revision()).unwrap();
+        assert_eq!(fx.get("report").unwrap(), draft);
+        assert_eq!(
+            fx.read(),
+            commented.replace(
+                "verify = \"verify\" # 校验回执",
+                "verify = \"compare_totals\" # 校验回执",
+            )
+        );
+    }
+
+    #[test]
+    fn switching_kinds_removes_conflicting_keys_and_omits_default_policies() {
+        let fx = new_fx();
+        let mut draft = fx.get("alpha").unwrap();
+        let defaults = TaskDraft::job_default();
+        draft.kind = defaults.kind;
+        draft.night_policy = defaults.night_policy;
+        draft.job = defaults.job;
+        let outcome = fx.save(&draft, &fx.revision()).unwrap();
+        assert!(
+            !outcome
+                .issues
+                .iter()
+                .any(|issue| issue.severity == super::super::Severity::Error),
+            "{:?}",
+            outcome.issues
+        );
+        let text = fx.read();
+        assert!(text.contains("[tasks.job]"), "{text}");
+        assert!(!text.contains("night_policy"), "{text}");
+        assert!(!text.contains("[tasks.restart]"), "{text}");
+        assert!(!text.contains("auto_start"), "{text}");
+        assert!(!text.contains("phase_timeout_ms"), "{text}");
+
+        // 转回 service 时，带着旧 job 草稿的字段也会被清除。
+        draft.kind = "service".to_owned();
+        draft.night_policy = "keep".to_owned();
+        draft.requires_ready = Some("beta".to_owned());
+        fx.save(&draft, &outcome.revision).unwrap();
+        let text = fx.read();
+        for key in ["[tasks.job]", "trigger", "night_policy"] {
+            assert!(!text.contains(key), "{key}: {text}");
+        }
+        assert!(text.contains("# 健康探测"), "{text}");
+        assert!(fx.get("alpha").unwrap().job.is_none());
+    }
+
+    #[test]
+    fn unchanged_legacy_draft_upgrades_to_v3_with_version_comments_intact() {
+        for version in [1, 2] {
+            let fx = new_fx();
+            let source = fx
+                .read()
+                .replace("version = 3", &format!("version = {version} # schema"));
+            fs::write(&fx.path, &source).unwrap();
+            let draft = fx.get("alpha").unwrap();
+            assert_eq!(draft.kind, "service");
+            assert_eq!(draft.night_policy, "keep");
+            assert!(fx.save(&draft, &fx.revision()).unwrap().changed);
+            assert_eq!(
+                fx.read(),
+                source.replace(&format!("version = {version}"), "version = 3")
+            );
+            assert_eq!(
+                fs::read_to_string(migrate::backup_path(&fx.path, version)).unwrap(),
+                source
+            );
+        }
+    }
+
+    #[test]
+    fn inline_job_and_health_tables_preserve_format_and_comments() {
+        let fx = new_fx();
+        let source = format!(
+            r#"version = 3
+[[tasks]]
+id = "inline"
+name = "一次性任务"
+kind = "job"
+command = "{}"
+working_dir = "."
+health = {{ type = "http", url = "http://127.0.0.1:8765/ready" }} # 健康配置
+trigger = {{ type = "manual" }} # 触发来源
+job = {{ precheck = "precheck", steps = ["main"], verify = "verify" }} # 动作
+"#,
+            fx.slash(&fx.exe)
+        );
+        fs::write(&fx.path, &source).unwrap();
+        let mut draft = fx.get("inline").unwrap();
+        assert_eq!(draft.health.kind, "http");
+        assert_eq!(draft.job.as_ref().unwrap().steps, ["main"]);
+        assert!(!fx.save(&draft, &fx.revision()).unwrap().changed);
+
+        draft.job.as_mut().unwrap().verify = "compare_totals".to_owned();
+        fx.save(&draft, &fx.revision()).unwrap();
+        assert_eq!(fx.get("inline").unwrap(), draft);
+        assert_eq!(
+            fx.read(),
+            source.replace("verify = \"verify\"", "verify = \"compare_totals\"")
+        );
     }
 
     #[test]

@@ -5,6 +5,6 @@
 // 改名字时同步：src-tauri/src/brand.rs、src/app.html、tauri.conf.json 与文档标题。
 export const BRAND = {
   name: "Rook",
-  tagline: "本机脚本的常驻值守",
-  promise: "让本机脚本一直在岗",
+  tagline: "本地脚本控制台",
+  promise: "脚本运行，尽在掌握",
 } as const;

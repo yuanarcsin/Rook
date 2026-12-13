@@ -14,9 +14,11 @@ export const notificationKindLabel: Record<NotificationKind, string> = {
   needs_human: "等待人工处理",
   crash_loop: "脚本已暂停",
   restart_budget: "脚本已暂停（重启过频）",
-  start_failed: "启动失败",
+  start_failed: "运行失败",
   stop_timeout: "停止超时",
   config_error: "配置有误",
+  job_failed: "一次性任务失败",
+  night_digest: "夜间任务告警摘要",
   config_warning: "配置提醒",
 };
 
@@ -51,6 +53,14 @@ export function humanizeNotification(
     };
   }
 
+  if (notification.kind === "night_digest") {
+    return {
+      title: notification.title,
+      summary: `夜间有 ${notification.count} 件任务告警，详情见任务页。`,
+      tone: notification.level === "high" ? "bad" : "warn",
+    };
+  }
+
   if (notification.count > 1) {
     return {
       title: `${notification.count} 个脚本需要你处理`,
@@ -60,6 +70,12 @@ export function humanizeNotification(
   }
 
   switch (notification.kind) {
+    case "job_failed":
+      return {
+        title: `${who}运行失败`,
+        summary: "打开任务页查看失败动作和本次运行日志，处理后可以重试。",
+        tone: "bad",
+      };
     case "needs_human":
       return {
         title: `${who}在等你处理`,
@@ -83,9 +99,9 @@ export function humanizeNotification(
       };
     case "start_failed":
       return {
-        title: `${who}没能启动`,
+        title: `${who}运行失败`,
         summary:
-          "进程没有跑起来，通常是命令、工作目录或端口有问题。确认后可以手动重试。",
+          "请查看脚本日志和启动配置，确认退出原因后再重试。",
         tone: "bad",
       };
     case "stop_timeout":

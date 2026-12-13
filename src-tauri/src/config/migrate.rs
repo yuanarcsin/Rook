@@ -1,27 +1,31 @@
 //! 配置 schema 的逐版本迁移。
 //!
-//! v2 与 v1 的配置字段相同，只提升版本号。加载迁移发生在内存中，原文件不会在
-//! 加载时被静默改写；下次通过编辑器保存时才由 `editor::commit` 写入 v2。
-//! 运行状态文件 `state.json` 不随配置升版：其 schema 仍为 1，任务 id 保留即可。
+//! v1 → v2 → v3 只更新版本号；新字段由校验层填入缺省值。
+//! 加载时保留原文件字节，state.json 的 schema 仍为 1。
 
-use std::fs;
 use std::path::{Path, PathBuf};
 
 use super::model::SCHEMA_VERSION;
 
+pub(super) fn target_version(from: i64) -> Option<i64> {
+    let v2 = if from == 1 { 2 } else { from };
+    match v2 {
+        2 => Some(3),
+        SCHEMA_VERSION => Some(SCHEMA_VERSION),
+        _ => None,
+    }
+}
+
 /// 把已知旧版本迁移到当前 schema；字段全部保留。
 pub fn migrate_value(mut value: toml::Value, from: i64) -> Result<toml::Value, String> {
-    match from {
-        2 => Ok(value),
-        1 => {
-            let table = value
-                .as_table_mut()
-                .ok_or_else(|| "配置迁移失败：顶层不是 TOML 表".to_owned())?;
-            table.insert("version".to_owned(), toml::Value::Integer(SCHEMA_VERSION));
-            Ok(value)
-        }
-        _ => Err(format!("不支持的配置迁移来源版本 {from}")),
+    let target = target_version(from).ok_or_else(|| format!("不支持的配置迁移来源版本 {from}"))?;
+    if from != target {
+        let table = value
+            .as_table_mut()
+            .ok_or_else(|| "配置迁移失败：顶层不是 TOML 表".to_owned())?;
+        table.insert("version".to_owned(), toml::Value::Integer(target));
     }
+    Ok(value)
 }
 
 /// 迁移前的备份路径：同目录 `<文件名>.v{from}.bak`。
@@ -31,25 +35,11 @@ pub fn backup_path(path: &Path, from: i64) -> PathBuf {
     path.with_file_name(name)
 }
 
-/// 迁移前尽力保留原始文件；已有备份不覆盖，失败只告警，不阻止加载。
-pub fn backup_before_migrate(path: &Path, from: i64) {
-    let backup = backup_path(path, from);
-    if backup.exists() {
-        tracing::warn!(
-            config = %path.display(),
-            backup = %backup.display(),
-            "配置迁移备份已存在，保留原备份并继续加载"
-        );
-        return;
-    }
-    if let Err(error) = fs::copy(path, &backup) {
-        tracing::warn!(
-            config = %path.display(),
-            backup = %backup.display(),
-            %error,
-            "配置迁移前备份失败（继续加载）"
-        );
-    }
+/// 从表头读取需要显式升级的旧版本。
+pub(super) fn legacy_version(doc: &toml_edit::DocumentMut) -> Option<i64> {
+    doc.get("version")
+        .and_then(toml_edit::Item::as_integer)
+        .filter(|&version| target_version(version).is_some_and(|target| target > version))
 }
 
 #[cfg(test)]
@@ -65,7 +55,7 @@ mod tests {
         let migrated = migrate_value(value, 1).expect("迁移 v1");
         assert_eq!(
             migrated.get("version").and_then(toml::Value::as_integer),
-            Some(2)
+            Some(3)
         );
         assert_eq!(
             migrated.get("name").and_then(toml::Value::as_str),
@@ -85,15 +75,15 @@ mod tests {
 
     #[test]
     fn current_version_is_returned_unchanged() {
-        let value: toml::Value = toml::from_str("version = 2\nname = \"demo\"\n").expect("解析 v2");
-        assert_eq!(migrate_value(value.clone(), 2), Ok(value));
+        let value: toml::Value = toml::from_str("version = 3\nname = \"demo\"\n").expect("解析 v3");
+        assert_eq!(migrate_value(value.clone(), 3), Ok(value));
     }
 
     #[test]
     fn unsupported_source_version_is_an_error() {
-        let value: toml::Value = toml::from_str("version = 3\n").expect("解析 v3");
-        let error = migrate_value(value, 3).expect_err("v3 不应迁移");
-        assert!(error.contains('3'), "{error}");
+        let value: toml::Value = toml::from_str("version = 4\n").expect("解析 v4");
+        let error = migrate_value(value, 4).expect_err("v4 不应迁移");
+        assert!(error.contains('4'), "{error}");
     }
 
     #[test]

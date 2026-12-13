@@ -113,6 +113,39 @@ fn heartbeat_healthy_tracks_content_change() {
 }
 
 #[test]
+fn workflow_reports_require_current_instance_and_increasing_sequence() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("workflow.hb");
+    let mono = Instant::now();
+    let at = crate::state_store::Timestamp::now();
+    let expires = at.datetime() + chrono::TimeDelta::minutes(30);
+    let mut probe = HeartbeatProbe::new(heartbeat_spec(&path, "current", 10000), mono);
+    let mut payload = serde_json::json!({
+        "instance": "current", "seq": 1, "ts": at, "status": "ok"
+    });
+    fs::write(&path, payload.to_string()).unwrap();
+    let startup = probe.probe(mono).heartbeat.unwrap();
+    assert!(startup.workflow_ready.is_none() && startup.success.is_none());
+    payload["ready"] = serde_json::json!(true);
+    payload["success"] = serde_json::json!({
+        "event": "checkin_succeeded", "id": "class-42", "at": at, "expires_at": expires.to_rfc3339()
+    });
+    fs::write(&path, payload.to_string()).unwrap();
+    let replay = probe.probe(mono + ms(1)).heartbeat.unwrap();
+    assert!(replay.workflow_ready.is_none() && replay.success.is_none());
+    payload["seq"] = serde_json::json!(2);
+    fs::write(&path, payload.to_string()).unwrap();
+    let confirmed = probe.probe(mono + ms(2)).heartbeat.unwrap();
+    assert_eq!(confirmed.workflow_ready, Some(true));
+    assert_eq!(confirmed.success.unwrap().id, "class-42");
+    payload["instance"] = serde_json::json!("old");
+    fs::write(path, payload.to_string()).unwrap();
+    let wrong = probe.probe(mono + ms(3));
+    assert!(matches!(wrong.outcome, ProbeOutcome::Unhealthy(_)));
+    assert!(wrong.heartbeat.unwrap().success.is_none());
+}
+
+#[test]
 fn heartbeat_missing_is_pending_then_fails_after_seen() {
     let dir = tempfile::tempdir().expect("临时目录");
     let path = dir.path().join("task.hb");

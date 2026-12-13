@@ -81,6 +81,10 @@
       original = text;
       app.applySnapshot(result.snapshot);
       notice = result.changed ? "已保存并重新加载配置。" : "内容未变化，无需保存。";
+      if (result.changed) {
+        const saved = await readConfigText().catch(() => null);
+        if (saved?.revision === revision) text = original = saved.text;
+      }
     } catch (failure) {
       const detail = failure as ConfigTextError | null;
       if (detail && detail.stage === "conflict") {

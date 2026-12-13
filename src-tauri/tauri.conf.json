@@ -1,7 +1,7 @@
 {
   "$schema": "https://schema.tauri.app/config/2",
   "productName": "Rook",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "identifier": "com.rook.app",
   "mainBinaryName": "Rook",
   "build": {
@@ -36,8 +36,14 @@
     ],
     "publisher": "Rook",
     "licenseFile": "../LICENSE",
-    "shortDescription": "本机脚本的常驻值守",
-    "longDescription": "Rook 负责把用户自己的自动化脚本按时拉起、崩溃重启、探测健康并留存日志。",
+    "shortDescription": "本地脚本控制台",
+    "longDescription": "运行本地脚本、跟踪实时输出，按需设置运行时段和异常重启。",
+    "resources": {
+      "../examples/night-resource-monitor/rook.plugin.toml": "plugins/night-resource-monitor/rook.plugin.toml",
+      "../examples/night-resource-monitor/monitor.ps1": "plugins/night-resource-monitor/monitor.ps1",
+      "../examples/night-resource-monitor/WindowsResources.cs": "plugins/night-resource-monitor/WindowsResources.cs",
+      "../examples/night-resource-monitor/README.md": "plugins/night-resource-monitor/README.md"
+    },
     "icon": [
       "icons/32x32.png",
       "icons/128x128.png",

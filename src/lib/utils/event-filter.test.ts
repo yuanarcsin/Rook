@@ -43,6 +43,14 @@ describe("parseEventLine", () => {
     expect(parseEventLine("   ")).toBeNull();
   });
 
+  it("父运行链接按完整运行 ID 筛选", () => {
+    const parent = line("run.closed", "inventory", { run: "r21" });
+    const other = line("run.queued", "daily-report", { run: "r210", parent_run: "r21" });
+    const unrelated = line("run.phase", "other", { run: "r211" });
+    expect(filterEventLines([parent, other, unrelated], { taskId: null, runId: "r21", search: "", transitionsOnly: true }))
+      .toEqual([parent]);
+  });
+
   it("非对象 JSON 返回 null", () => {
     expect(parseEventLine("42")).toBeNull();
     expect(parseEventLine("null")).toBeNull();
@@ -57,6 +65,8 @@ describe("parseEventLine", () => {
     const raw = JSON.stringify({ ts: "bad", level: "warn", fields: {} });
     const record = parseEventLine(raw);
     expect(record?.event).toBe("warn");
+    expect(record?.level).toBe("warn");
+    expect(parseEventLine('{"level":"ERROR","event":"task.exit"}')?.level).toBe("error");
     expect(record?.time).toBe("--:--:--");
   });
 });
@@ -128,6 +138,16 @@ describe("filterEventLines", () => {
       search: "TASK.LOG",
     });
     expect(result).toEqual([lines[1]]);
+  });
+
+  it("可用界面显示的脚本名搜索，仍遵守状态变化筛选", () => {
+    const result = filterEventLines(lines, {
+      taskId: null,
+      taskNames: new Map([["alpha", "本地网关 A"]]),
+      transitionsOnly: true,
+      search: "网关 a",
+    });
+    expect(result).toEqual([lines[0]]);
   });
 
   it("组合过滤：任务 + 迁移 + 搜索", () => {

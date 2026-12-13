@@ -70,6 +70,15 @@ fn supervision_machine(policy: RestartPolicy) -> RestartMachine<FixedRandom> {
 /// M3-4b 测试用最小任务配置（其余取默认值）。
 fn supervision_task(id: &str) -> TaskConfig {
     TaskConfig {
+        kind: crate::config::TaskKind::Service,
+        night_policy: crate::config::NightPolicy::Keep,
+        trigger: crate::config::TriggerConfig {
+            kind: crate::config::TriggerKind::Manual,
+            task: None,
+            event: None,
+        },
+        requires_ready: None,
+        job: None,
         id: id.to_owned(),
         name: format!("任务 {id}"),
         enabled: true,
@@ -1381,6 +1390,15 @@ fn task_spec_from_config_maps_all_fields() {
     };
 
     let mut task = TaskConfig {
+        kind: crate::config::TaskKind::Service,
+        night_policy: crate::config::NightPolicy::Keep,
+        trigger: crate::config::TriggerConfig {
+            kind: crate::config::TriggerKind::Manual,
+            task: None,
+            event: None,
+        },
+        requires_ready: None,
+        job: None,
         id: "alpha".to_owned(),
         name: "甲任务".to_owned(),
         enabled: true,

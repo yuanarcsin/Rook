@@ -6,9 +6,9 @@ use std::path::Path;
 
 use super::error::LoadError;
 
-/// 默认配置模板：注释齐全、`version = 2`、不含任何启用的任务。
+/// 默认配置模板：注释齐全、`version = 3`、不含任何启用的任务。
 // 显示名改动时同步这一行（raw string 无法引用 brand::DISPLAY_NAME）。
-pub const DEFAULT_CONFIG_TEMPLATE: &str = r#"# Rook 配置文件（schema version 1）
+pub const DEFAULT_CONFIG_TEMPLATE: &str = r#"# Rook 配置文件（schema version 3）
 #
 # 这个文件描述"你希望脚本怎么跑"，是唯一事实源：
 # 可以手动编辑、进版本库、备份、diff；界面只是可选的编辑器。
@@ -19,16 +19,21 @@ pub const DEFAULT_CONFIG_TEMPLATE: &str = r#"# Rook 配置文件（schema versio
 #   2. <程序目录>/Rook.toml（便携版）
 #   3. %APPDATA%/Rook/config.toml（本文件）
 # 相对路径一律相对本文件所在目录解析；%VAR% 按环境变量展开，未知变量视为错误。
-# 完整字段说明见 docs/02-task-model-and-config.md。
+# 配置示例见 https://github.com/yuanarcsin/Rook#脚本配置
 
-version = 2
+version = 3
 
 [app]
-# 窗口行为（2026-11-04）：双击/手动启动显示主窗口；--autostart 静默驻留托盘。
+# 窗口行为：双击/手动启动显示主窗口；--autostart 静默驻留托盘。
 # language = "zh-CN"            # zh-CN | en-US（预留，当前版本不生效）
 # theme = "system"              # system | light | dark（预留，当前版本不生效）
 confirm_exit = true             # 有任务在运行时，托盘退出需要确认
 # data_dir = ""                 # 空 = %LOCALAPPDATA%/Rook
+
+# [night]
+# enabled = false
+# start = "23:00"
+# end = "07:00"
 
 [supervisor]
 # start_stagger_ms = 800        # 多个 auto_start 任务的错峰启动间隔

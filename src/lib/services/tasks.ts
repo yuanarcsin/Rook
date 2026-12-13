@@ -4,6 +4,10 @@
 // 错误落位（app.taskErrors）与通知已读收敛。
 
 import {
+  cancelRun,
+  retryRun,
+  runTask,
+  runTaskNow,
   openTaskPanel,
   readConfigText,
   reorderTasks,
@@ -15,7 +19,7 @@ import {
   type TaskSnapshot,
 } from "$lib/api";
 import { app } from "$lib/state/app.svelte";
-import { errorMessage } from "$lib/utils/task-utils";
+import { errorMessage, newOperationId } from "$lib/utils/task-utils";
 import type { TaskAction } from "$lib/utils/task-utils";
 
 /** 批量启停时同时进行的命令数上限。 */
@@ -29,47 +33,56 @@ export type BatchReport = { ok: number; failed: number; message: string };
  * 失败只写到该任务的错误位，不打断页面；成功后把该任务的通知标为已读——
  * 用户已经动手处理过，不需要再提示一次。
  */
-export async function runTaskAction(task: TaskSnapshot, action: TaskAction): Promise<void> {
-  if (app.isTaskBusy(task.id)) {
-    return;
-  }
-  app.taskBusy = { ...app.taskBusy, [task.id]: action };
-  app.taskErrors = { ...app.taskErrors, [task.id]: null };
+export type JobAction = "run" | "runNow" | "retry" | "cancel";
+
+export async function runTaskAction(task: TaskSnapshot, action: TaskAction | JobAction): Promise<boolean> {
+  if (app.isTaskBusy(task.id) || !task.allowedActions[action]) return false;
+  const seen = new Set(app.notifications.filter(item => item.taskId === task.id).map(item => item.key));
+  const serviceAction = action === "start" || action === "stop" || action === "restart";
+  app.taskBusy = { __proto__: null, ...app.taskBusy, [task.id]: serviceAction ? action : "job" };
+  app.taskErrors = { __proto__: null, ...app.taskErrors, [task.id]: null };
   try {
-    const result = await (
-      action === "start" ? startTask : action === "stop" ? stopTask : restartTask
-    )(task.id);
-    app.applySnapshot(result.snapshot);
+    if (serviceAction) {
+      const result = await ({ start: startTask, stop: stopTask, restart: restartTask }[action])(task.id);
+      app.applySnapshot(result.snapshot);
+    } else if (action === "run") {
+      await runTask(task.id, newOperationId());
+    } else if (task.run) {
+      await ({ runNow: runTaskNow, retry: retryRun, cancel: cancelRun }[action])(task.run.runId);
+    } else {
+      throw new Error("运行记录已变化，请刷新后重试");
+    }
     app.notifications = app.notifications.map((item) =>
-      item.taskId === task.id && !item.read ? { ...item, read: true } : item,
+      seen.has(item.key) && !item.read ? { ...item, read: true } : item,
     );
-    app.toasts = app.toasts.filter((key) => {
-      const item = app.notifications.find((entry) => entry.key === key);
-      return item !== undefined && item.taskId !== task.id;
-    });
+    app.toasts = app.toasts.filter(key => !seen.has(key));
+    return true;
   } catch (error) {
-    app.taskErrors = { ...app.taskErrors, [task.id]: errorMessage(error) };
+    app.taskErrors = { __proto__: null, ...app.taskErrors, [task.id]: errorMessage(error) };
+    return false;
   } finally {
-    app.taskBusy = { ...app.taskBusy, [task.id]: null };
+    app.taskBusy = { __proto__: null, ...app.taskBusy, [task.id]: null };
   }
 }
 
 /** 批量启停：按快照顺序执行，并发上限 BATCH_CONCURRENCY，单项失败不影响其余。 */
-export async function runBatch(kind: "start" | "stop"): Promise<BatchReport> {
+export async function runBatch(kind: "start" | "stop", targets: TaskSnapshot[], revision: string): Promise<BatchReport> {
   const verb = kind === "start" ? "启动" : "停止";
-  const targets = app.tasks.filter((task) => task.allowedActions?.[kind] === true);
   if (targets.length === 0) {
     return { ok: 0, failed: 0, message: "没有需要" + verb + "的脚本" };
   }
   let ok = 0;
   const failures: string[] = [];
   await forEachLimit(targets, BATCH_CONCURRENCY, async (task) => {
-    try {
-      const result = await (kind === "start" ? startTask : stopTask)(task.id);
-      app.applySnapshot(result.snapshot);
+    // 确认后不扩大范围，也不终止刚刚替换的实例。
+    const current = app.tasks.find((entry) => entry.id === task.id);
+    if (app.snapshot?.configRevision !== revision || !current?.allowedActions[kind] || app.isTaskBusy(task.id)
+        || current.runtime?.instanceId !== task.runtime?.instanceId) {
+      failures.push((task.name || task.id) + " 状态已变化，已跳过");
+    } else if (await runTaskAction(current, kind)) {
       ok += 1;
-    } catch (error) {
-      failures.push((task.name || task.id) + "：" + errorMessage(error));
+    } else {
+      failures.push((task.name || task.id) + "：" + app.taskErrors[task.id]);
     }
   });
   return {

@@ -18,6 +18,45 @@ fn state_path(dir: &tempfile::TempDir) -> PathBuf {
     dir.path().join(STATE_FILE_NAME)
 }
 
+#[test]
+fn invalid_run_identities_do_not_discard_legacy_task_state() {
+    use crate::job::state::{RunRecord, TriggerSource};
+
+    let dir = tempdir();
+    let path = state_path(&dir);
+    let mut state = sample_state();
+    let at = ts("2026-11-02T04:40:00Z");
+    for id in ["r1", ".."] {
+        state.record_run(&RunRecord::manual(id.into(), "inventory".into(), at));
+    }
+    state.record_run(&RunRecord::queued(
+        "r2".into(),
+        "inventory".into(),
+        TriggerSource::AfterSuccess {
+            parent_run_id: "..".into(),
+        },
+        at,
+    ));
+    state.runs.insert(
+        "r3".into(),
+        RunRecord::manual("r4".into(), "inventory".into(), at),
+    );
+    save(&path, &state).unwrap();
+
+    let loaded = load(&path);
+    assert_eq!(loaded.status, LoadStatus::Loaded);
+    assert_eq!(loaded.state.tasks, state.tasks);
+    assert_eq!(
+        loaded
+            .state
+            .runs
+            .keys()
+            .map(String::as_str)
+            .collect::<Vec<_>>(),
+        ["r1"]
+    );
+}
+
 fn ts(text: &str) -> Timestamp {
     Timestamp::parse(text).expect("合法 RFC-3339 时间")
 }
@@ -515,4 +554,133 @@ fn state_store_wrapper_roundtrip() {
         SaveOutcome::Written
     );
     assert_eq!(explicit.load().state, sample_state());
+}
+
+// ---------------------------------------------------------------- R04：历史淘汰
+
+#[test]
+fn prune_history_drops_expired_dedup_and_window_records() {
+    let mut state = PersistedState::default();
+    let now = ts("2026-11-25T12:00:00Z");
+    state
+        .run_dedup
+        .insert("r1:report".into(), ts("2026-11-10T00:00:00Z"));
+    state
+        .run_dedup
+        .insert("r2:report".into(), ts("2026-11-24T00:00:00Z"));
+    state.consumed_windows.insert(
+        "inventory:2026-11-09T23:30".into(),
+        ts("2026-11-09T23:30:00Z"),
+    );
+    state.consumed_windows.insert(
+        "inventory:2026-11-24T23:30".into(),
+        ts("2026-11-24T23:30:00Z"),
+    );
+
+    let removed = state.prune_history(now, 7);
+    assert_eq!(removed, 2);
+    assert!(state.run_dedup.contains_key("r2:report"));
+    assert!(
+        state
+            .consumed_windows
+            .contains_key("inventory:2026-11-24T23:30")
+    );
+}
+
+#[test]
+fn prune_history_keeps_dedup_for_active_runs() {
+    use crate::job::state::{RunRecord, TriggerSource};
+
+    let mut state = PersistedState::default();
+    let now = ts("2026-11-25T12:00:00Z");
+    // 等待中的子运行：父 run_id 的去重键必须保留，否则恢复后会重复派发。
+    let child = RunRecord::queued(
+        "r9".into(),
+        "report".into(),
+        TriggerSource::AfterSuccess {
+            parent_run_id: "r1".into(),
+        },
+        ts("2026-11-01T00:00:00Z"),
+    );
+    state.record_run(&child);
+    state
+        .run_dedup
+        .insert("r1:report".into(), ts("2026-11-01T00:00:00Z"));
+
+    assert_eq!(state.prune_history(now, 7), 0);
+    assert!(state.run_dedup.contains_key("r1:report"));
+}
+
+#[test]
+fn prune_history_zero_days_is_a_noop() {
+    let mut state = PersistedState::default();
+    state
+        .run_dedup
+        .insert("r1:report".into(), ts("2020-01-01T00:00:00Z"));
+    assert_eq!(state.prune_history(ts("2026-11-25T12:00:00Z"), 0), 0);
+    assert!(state.run_dedup.contains_key("r1:report"));
+}
+
+// ---------------------------------------------------------------- R01：后台写线程契约
+
+#[test]
+fn state_writer_queues_and_flushes() {
+    use std::time::Duration;
+
+    let dir = tempdir();
+    let writer = StateWriter::spawn();
+    let store = StateStore::in_dir(dir.path());
+    let mut state = sample_state();
+    state.run_seq = 11;
+    writer.queue(store.clone(), state);
+    assert!(writer.flush(Duration::from_secs(5)), "写线程应在超时前排空");
+    assert_eq!(store.load().state.run_seq, 11);
+}
+
+#[test]
+fn state_writer_blocking_save_reports_errors() {
+    let dir = tempdir();
+    let writer = StateWriter::spawn();
+    let store = StateStore::in_dir(dir.path());
+    let mut state = sample_state();
+    state.run_seq = 3;
+    assert!(writer.save_blocking(store.clone(), state).is_ok());
+    assert_eq!(store.load().state.run_seq, 3);
+
+    // 父路径是文件：建目录失败应返回错误而不是 panic。
+    let blocked = dir.path().join("blocked");
+    fs::write(&blocked, b"x").expect("占用父路径");
+    let broken = StateStore::new(blocked.join("state.json"));
+    assert!(
+        writer.save_blocking(broken, sample_state()).is_err(),
+        "不可写路径必须返回错误"
+    );
+}
+
+#[test]
+fn state_writer_coalesces_pending_snapshots() {
+    use std::time::Duration;
+
+    let dir = tempdir();
+    let writer = StateWriter::spawn();
+    let store = StateStore::in_dir(dir.path());
+    for seq in 0..40u64 {
+        let mut state = sample_state();
+        state.run_seq = seq;
+        writer.queue(store.clone(), state);
+    }
+    assert!(writer.flush(Duration::from_secs(5)));
+    assert_eq!(store.load().state.run_seq, 39);
+}
+
+#[test]
+fn oversized_state_file_is_treated_as_untrusted() {
+    let dir = tempdir();
+    let path = state_path(&dir);
+    let file = fs::File::create(&path).unwrap();
+    file.set_len(super::store::MAX_STATE_BYTES + 1).unwrap();
+    drop(file);
+    let loaded = load(&path);
+    assert!(matches!(loaded.status, LoadStatus::Corrupted { .. }));
+    assert_eq!(loaded.state, PersistedState::default());
 }

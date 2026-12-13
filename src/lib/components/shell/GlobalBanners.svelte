@@ -39,6 +39,12 @@
 
 </script>
 
+{#if app.subscriptionError || (app.snapshot && app.loadError)}
+  <div class="callout callout-warn" role="status">
+    {app.subscriptionError || app.loadError}
+    <button type="button" class="btn btn-sm" onclick={() => void app.load()}>刷新状态</button>
+  </div>
+{/if}
 {#if app.snapshot?.configError}
   {@const configError = app.snapshot.configError}
   <div class="callout callout-danger" role="alert">

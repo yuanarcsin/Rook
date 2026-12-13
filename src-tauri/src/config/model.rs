@@ -6,10 +6,15 @@
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 
+use chrono::NaiveTime;
+use serde::{Deserialize, Serialize};
+
 use crate::schedule::Window;
 
 /// 当前支持的 schema 版本。
-pub const SCHEMA_VERSION: i64 = 2;
+pub const SCHEMA_VERSION: i64 = 3;
+pub(super) const DEFAULT_PHASE_TIMEOUT_MS: u64 = 60_000;
+pub(super) const MAX_WORKFLOW_COORDINATE: i64 = 24_000;
 
 /// 生成字符串枚举：`parse` 用于把 TOML 里的字符串转成强类型。
 macro_rules! str_enum {
@@ -100,7 +105,28 @@ str_enum!(Encoding {
     Gb18030 => "gb18030",
 });
 
+str_enum!(TaskKind { Service => "service", Job => "job" });
+str_enum!(NightPolicy { Keep => "keep", Light => "light", Defer => "defer" });
+str_enum!(TriggerKind {
+    Manual => "manual",
+    WindowEnter => "window_enter",
+    AfterSuccess => "after_success",
+    AfterServiceSuccess => "after_service_success",
+});
+
+pub(crate) fn valid_workflow_event(value: &str) -> bool {
+    let mut bytes = value.bytes();
+    value.len() <= 64
+        && bytes.next().is_some_and(|first| first.is_ascii_lowercase())
+        && bytes.all(|byte| {
+            byte.is_ascii_lowercase() || byte.is_ascii_digit() || matches!(byte, b'_' | b'-')
+        })
+}
+
 impl_str_enum!(
+    TaskKind,
+    NightPolicy,
+    TriggerKind,
     Language,
     Theme,
     ApplyChanges,
@@ -123,8 +149,25 @@ pub struct Config {
     pub autostart: AutostartConfig,
     pub notifications: NotificationsConfig,
     pub logs: LogsConfig,
+    pub night: NightConfig,
+    pub workflow_canvas: Option<WorkflowCanvasDraft>,
     /// 顺序与文件中的 `[[tasks]]` 一致；含校验失败的任务（用 issues 区分）。
     pub tasks: Vec<TaskConfig>,
+}
+
+/// Positions and membership on the saved workflow canvas.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct WorkflowCanvasDraft {
+    #[serde(default)]
+    pub nodes: BTreeMap<String, WorkflowCanvasNode>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct WorkflowCanvasNode {
+    pub x: i64,
+    pub y: i64,
 }
 
 impl Config {
@@ -236,9 +279,47 @@ impl Default for LogsConfig {
     }
 }
 
+/// 全局本地夜间时段。
+#[derive(Debug, Clone, PartialEq)]
+pub struct NightConfig {
+    pub enabled: bool,
+    pub start: NaiveTime,
+    pub end: NaiveTime,
+}
+
+impl Default for NightConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            start: NaiveTime::from_hms_opt(23, 0, 0).unwrap(),
+            end: NaiveTime::from_hms_opt(7, 0, 0).unwrap(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct TriggerConfig {
+    pub kind: TriggerKind,
+    pub task: Option<String>,
+    pub event: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub struct JobConfig {
+    pub precheck: String,
+    pub steps: Vec<String>,
+    pub verify: String,
+    pub phase_timeout_ms: u64,
+}
+
 /// 一个被监督的任务。
 #[derive(Debug, Clone, PartialEq)]
 pub struct TaskConfig {
+    pub kind: TaskKind,
+    pub night_policy: NightPolicy,
+    pub trigger: TriggerConfig,
+    pub requires_ready: Option<String>,
+    pub job: Option<JobConfig>,
     pub id: String,
     pub name: String,
     pub enabled: bool,

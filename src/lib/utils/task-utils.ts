@@ -2,7 +2,8 @@
 //
 // 状态展示规则与 docs/03 状态机、托盘菜单保持一致：界面不允许后端会拒绝的动作。
 
-import type { AutostartStatus, PausedReason, TaskSnapshot } from "$lib/api";
+import type { AutostartStatus, NightPolicy, NightView, PausedReason, RunOutcome, RunPhase, RunView, RunWaitingReason, TaskSnapshot, TriggerKind } from "$lib/api";
+import { formatWhen } from "$lib/utils/format";
 
 export type TaskAction = "start" | "stop" | "restart";
 
@@ -98,14 +99,92 @@ export const displayStatusLabel: Record<string, string> = {
   invalid: "无效",
   starting: "启动中",
   running: "运行中",
+  waiting: "等待中",
   stopping: "停止中",
   stopped: "已停止",
+  failed: "运行失败",
   paused: "已暂停",
   needs_human: "需要人工处理",
   backoff: "退避重试",
   disabled: "已禁用",
   unknown: "—",
 };
+
+export const runOutcomeLabel: Record<RunOutcome, string> = {
+  succeeded: "成功",
+  failed: "失败",
+  skipped: "已跳过",
+  cancelled: "已取消",
+  interrupted: "已中断",
+  stopped: "已停止",
+};
+
+export const runPhaseLabel: Record<RunPhase, string> = {
+  queued: "排队",
+  prechecking: "前置检查",
+  executing: "执行步骤",
+  verifying: "结果验证",
+  closed: "已结束",
+};
+
+export const runTriggerLabel: Record<TriggerKind, string> = {
+  manual: "手动",
+  window_enter: "进入运行时段",
+  after_success: "上游验证成功",
+  after_service_success: "收到成功回执",
+};
+
+export const runWaitingLabel: Record<RunWaitingReason, string> = {
+  night_deferred: "夜间延期",
+  waiting_slot: "等待执行名额",
+  waiting_ready: "等待所需服务就绪",
+  waiting_window: "等待任务运行时段",
+  queued: "已排队",
+};
+
+const runCloseLabels = new Map<string, string>([
+  ["succeeded", "验证通过"],
+  ["failed", "动作失败"],
+  ["needs_human", "需要人工处理"],
+  ["skipped", "前置检查确认无待处理内容"],
+  ["skipped(window_closed)", "触发时不在任务运行时段"],
+  ["skipped(expired)", "超过最迟开始时间"],
+  ["skipped(config_changed)", "任务执行定义已变更"],
+  ["skipped(disabled)", "任务已禁用"],
+  ["skipped(invalid_task)", "任务配置无效"],
+  ["skipped(automatic_suppressed)", "自动启动已被停止、暂停或抑制"],
+  ["cancelled", "运行已取消"],
+  ["cancelled(user)", "用户取消"],
+  ["cancelled(window_ended)", "任务运行时段已结束"],
+  ["cancelled(config_removed)", "任务已删除或禁用"],
+  ["cancelled(config_changed)", "任务配置已失效"],
+  ["interrupted", "运行中断，结果未知"],
+  ["stopped", "正常停止"],
+]);
+
+export function runCloseText(reason: string): string {
+  return runCloseLabels.get(reason) ?? reason;
+}
+
+export const nightPolicyLabel: Record<NightPolicy, string> = {
+  keep: "照常运行",
+  light: "轻量执行",
+  defer: "延到白天",
+};
+
+export function waitingText(run: Pick<RunView, "waitingReason" | "resumeAt">, now = Date.now()): string | null {
+  if (run.waitingReason === null) return null;
+  const reason = runWaitingLabel[run.waitingReason];
+  return run.resumeAt === null ? reason : reason + "，" + formatWhen(run.resumeAt, now) + " 重新检查";
+}
+
+export function nightStatusText(night: NightView, now = Date.now()): string {
+  const mode = night.mode === "night" ? "夜间轻量模式" : "日间模式";
+  const parts = [night.enabled ? mode : mode + "（夜间轻量模式已关闭）"];
+  if (night.nextSwitchAt !== null) parts.push(formatWhen(night.nextSwitchAt, now) + " 切换");
+  parts.push(night.waitingJobs + " 项任务等待中");
+  return parts.join(" · ");
+}
 
 /** 状态色调：ok（绿）/ info（蓝）/ warn（黄）/ bad（红）/ muted（灰）。 */
 export type StatusTone = "ok" | "info" | "warn" | "bad" | "muted";
@@ -115,6 +194,7 @@ export function statusTone(status: string): StatusTone {
     case "running":
       return "ok";
     case "starting":
+    case "waiting":
       return "info";
     case "stopping":
       return "warn";
@@ -123,6 +203,8 @@ export function statusTone(status: string): StatusTone {
     case "needs_human":
       return "warn";
     case "paused":
+    case "invalid":
+    case "failed":
       return "bad";
     default:
       return "muted";
@@ -133,6 +215,7 @@ export function statusTone(status: string): StatusTone {
 export function needsAttention(task: TaskSnapshot): boolean {
   return (
     !task.valid ||
+    task.displayStatus === "failed" ||
     task.supervisor.needsHuman.active ||
     task.supervisor.pausedReason !== null
   );
@@ -305,4 +388,19 @@ export function countMatches(lines: string[], query: string): number {
     }
   }
   return total;
+}
+
+/**
+ * 生成一次手动操作 ID（审查 R02）。
+ *
+ * 双击/IPC 重发会复用同一个 ID，后端据此拒绝重复执行业务；每次真实点击
+ * 生成一个新的。浏览器不支持 `crypto.randomUUID` 时退化为时间戳 + 随机数，
+ * 仍然满足后端 8..=64 位的 ASCII 约束。
+ */
+export function newOperationId(): string {
+  const cryptoApi = globalThis.crypto;
+  if (cryptoApi && typeof cryptoApi.randomUUID === "function") {
+    return cryptoApi.randomUUID();
+  }
+  return `op-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 10)}`;
 }

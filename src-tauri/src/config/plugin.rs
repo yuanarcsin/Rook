@@ -1606,6 +1606,13 @@ fn apply_manifest(table: &mut Table, manifest: &Manifest) {
     };
     set_sub_table(table, "health", health);
 
+    if table.get("kind").and_then(Item::as_str) != Some(super::TaskKind::Job.as_str()) {
+        apply_manifest_restart(table, manifest);
+    }
+    set_str(table, "plugin_version", &manifest.plugin.version);
+}
+
+fn apply_manifest_restart(table: &mut Table, manifest: &Manifest) {
     // 启动窗口限速字段归用户所有：清单不声明它们，同步时必须保留任务里已有的
     // `window_ms` / `max_starts_in_window`。即使清单没有 `[restart]` 表，也要
     // 保留一个只含这两个字段的表，避免同步把用户的安全设置删掉。
@@ -1635,8 +1642,6 @@ fn apply_manifest(table: &mut Table, manifest: &Manifest) {
         }
     }
     set_sub_table(table, "restart", restart);
-
-    set_str(table, "plugin_version", &manifest.plugin.version);
 }
 
 fn health_table(spec: &HealthSpec) -> Table {
@@ -2890,6 +2895,33 @@ needs_human_status = ["login_required", "blocked"]"#,
 
         let error = fx.preview().expect_err("超过 64KiB 应报错");
         assert_eq!(error.stage(), "read");
+    }
+
+    #[test]
+    fn sync_keeps_converted_job_actions_and_does_not_restore_restart_policy() {
+        let fx = new_fx();
+        fx.import(&fx.revision(), Some(&fx.data_dir)).unwrap();
+        let mut draft = super::super::get_task_draft(&fx.config_path, "ykt-gateway").unwrap();
+        let defaults = super::super::TaskDraft::job_default();
+        draft.kind = defaults.kind;
+        draft.night_policy = "keep".to_owned();
+        draft.job = defaults.job;
+        super::super::save_task_draft(&fx.config_path, &draft, &fx.revision(), Some(&fx.data_dir))
+            .unwrap();
+
+        fx.write_manifest(&fx.manifest_source().replace("1.2.0", "1.3.0"));
+        assert!(
+            fx.sync("ykt-gateway", &fx.revision(), Some(&fx.data_dir))
+                .unwrap()
+                .changed
+        );
+        let loaded = fx.load();
+        let job = loaded.config.task("ykt-gateway").unwrap();
+        assert!(loaded.is_task_valid(&job.id), "{:?}", loaded.issues);
+        assert_eq!(job.kind, super::super::TaskKind::Job);
+        assert_eq!(job.night_policy, super::super::NightPolicy::Keep);
+        assert_eq!(job.job.as_ref().unwrap().steps, ["main"]);
+        assert!(!fx.read().contains("[tasks.restart]"));
     }
 
     #[test]

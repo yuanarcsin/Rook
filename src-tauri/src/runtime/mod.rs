@@ -65,4 +65,5 @@ pub use supervision::{
     replay_alive_machine, restore_seed, running_instance_accepted, should_log_stop_retry,
     starting_instance_accepted, stop_retry_delay, sync_state,
 };
+pub(crate) use task::next_instance_id;
 pub use task::{InstanceContext, StartReason, TaskRuntime, TaskSpec};

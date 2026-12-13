@@ -1,7 +1,4 @@
 <script lang="ts">
-  // 自绘标题栏：窗口关闭系统边框（tauri.conf decorations=false）后，
-  // 由这一条 44px 区域承担拖动、双击最大化和窗口按钮。
-  // 背景保持透明，颜色直接透出主背景渐变（不再有系统强调色染出的淡蓝色横条）。
   import { onMount } from "svelte";
   import { getCurrentWindow, type Window } from "@tauri-apps/api/window";
   import { isMockMode } from "$lib/backend";
@@ -22,9 +19,11 @@
         const current = getCurrentWindow();
         win = current;
         maximized = await current.isMaximized();
+        if (cancelled) return;
         unlisten = await current.onResized(async () => {
           if (!cancelled) maximized = await current.isMaximized();
         });
+        if (cancelled) unlisten();
       } catch {
         // 窗口 API 不可用时保留可拖动区域，按钮退化为无操作。
       }
@@ -49,6 +48,10 @@
 </script>
 
 <header class="titlebar" data-tauri-drag-region>
+  <div class="titlebar-brand">
+    <img class="titlebar-mark" src="/favicon.png" alt="" draggable="false" />
+    <span>{BRAND.name}</span>
+  </div>
   <button
     type="button"
     class="titlebar-toggle"
@@ -61,10 +64,7 @@
     <Icon name="panel-left" size={16} />
   </button>
 
-  <div class="titlebar-brand">
-    <img class="titlebar-mark" src="/favicon.png" alt="" draggable="false" />
-    <span>{BRAND.name}</span>
-  </div>
+
 
   <div class="titlebar-controls">
     <button

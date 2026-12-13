@@ -2,8 +2,7 @@
 /**
  * 轻量类型契约检查（docs/19 B2）。
  *
- * 只比对 4 个核心 DTO 的**字段名与可选性**：
- *   Snapshot / TaskSnapshot / TaskDraft / PluginPreview
+ * 比对核心 DTO 的**字段名与可选性**。
  *
  * Rust 侧按 `pub field: Type,` 逐行提取（这些结构体没有跨行字段）；
  * TS 侧按 `export interface X {` 到顶格 `}` 之间的 `field: type;` 提取。
@@ -27,7 +26,19 @@ const ALLOW = new Map([]);
 const TYPES = [
   { name: "Snapshot", rust: "src-tauri/src/snapshot.rs" },
   { name: "TaskSnapshot", rust: "src-tauri/src/snapshot.rs" },
+  { name: "RunView", rust: "src-tauri/src/snapshot.rs" },
+  { name: "RunActionView", rust: "src-tauri/src/snapshot.rs" },
+  { name: "RunCloseView", rust: "src-tauri/src/snapshot.rs" },
+  { name: "RunTriggerView", rust: "src-tauri/src/snapshot.rs" },
+  { name: "TriggerView", rust: "src-tauri/src/snapshot.rs" },
+  { name: "JobView", rust: "src-tauri/src/snapshot.rs" },
+  { name: "NightView", rust: "src-tauri/src/snapshot.rs" },
+  { name: "AllowedActions", rust: "src-tauri/src/snapshot.rs" },
   { name: "TaskDraft", rust: "src-tauri/src/config/task_draft.rs" },
+  { name: "TaskDraftJob", rust: "src-tauri/src/config/task_draft.rs" },
+  { name: "WorkflowCanvasDraft", rust: "src-tauri/src/config/model.rs" },
+  { name: "WorkflowCanvasNode", rust: "src-tauri/src/config/model.rs" },
+  { name: "WorkflowCanvasUpdate", rust: "src-tauri/src/config/task_draft.rs" },
   { name: "PluginPreview", rust: "src-tauri/src/config/plugin.rs" },
 ];
 

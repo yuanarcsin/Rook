@@ -13,7 +13,7 @@
   import { describeSchedule, validateSchedule, WEEKDAY_OPTIONS } from "$lib/utils/schedule";
   import { errorMessage } from "$lib/utils/task-utils";
 
-  let { taskId, initial }: { taskId: string; initial: ScheduleView } = $props();
+  let { taskId, initial, job = false }: { taskId: string; initial: ScheduleView; job?: boolean } = $props();
 
   const weekdayOrder = WEEKDAY_OPTIONS.map((day) => day.value);
 
@@ -140,27 +140,30 @@
     return window.start !== "" && window.end !== "" && window.start > window.end;
   }
 
-  function dayLabel(day: string): string {
-    return WEEKDAY_OPTIONS.find((item) => item.value === day)?.label ?? day;
-  }
 </script>
 
 <div class="detail-section-head">
   <span class="detail-section-title">运行时段</span>
-  <span class="detail-note">{statusText}</span>
+  {#if loading}
+    <span class="detail-note">读取中…</span>
+  {:else}
+    <label class="toggle">
+      <input type="checkbox" aria-label="启用运行时段" bind:checked={schedule.enabled} disabled={saving || !loaded}
+        onchange={(event) => { if (event.currentTarget.checked && !schedule.windows.length) addWindow(); }} />
+      <span class="toggle-track"></span>
+    </label>
+  {/if}
 </div>
 
-{#if loading}
-  <p class="detail-note">读取中…</p>
-{:else}
-  <label class="toggle">
-    <input type="checkbox" bind:checked={schedule.enabled} disabled={saving} />
-    <span class="toggle-track"></span>
-    启用运行时段
-  </label>
-  <p class="schedule-hint">进入时段自动启动一次；时段结束停止该脚本的任何实例。</p>
-
+{#if !loading}
   {#if schedule.enabled}
+    <p class="schedule-hint">
+      {#if initial.enabled && !dirty}
+        {statusText}
+      {:else}
+        {job ? "仅在时段内开始，结束时取消尚未完成的任务。" : "到点启动，时段结束时停止所有实例。"}
+      {/if}
+    </p>
     <div class="schedule-windows">
       {#each schedule.windows as window, index (index)}
         <div class="schedule-window">
@@ -199,14 +202,11 @@
               <input type="time" bind:value={window.end} disabled={saving} />
             </label>
           </div>
-          <p class="schedule-hint">
-            {#if window.days.length === 0}
-              未选择星期
-            {:else}
-              生效：{window.days.map(dayLabel).join("、")}
-            {/if}
-            {#if isCrossMidnight(window)} · 跨午夜{/if}
-          </p>
+          {#if window.days.length === 0}
+            <p class="schedule-hint">请选择星期</p>
+          {:else if isCrossMidnight(window)}
+            <p class="schedule-hint">次日结束</p>
+          {/if}
         </div>
       {/each}
     </div>
@@ -236,5 +236,5 @@
   </div>
 
   {#if error}<p class="field-error" role="alert">{error}</p>{/if}
-  {#if notice}<p class="detail-note">{notice}</p>{/if}
+  {#if notice && !dirty}<p class="detail-note">{notice}</p>{/if}
 {/if}

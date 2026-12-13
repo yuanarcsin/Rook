@@ -62,6 +62,8 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use crate::config::{HealthKind, StopMethod, TaskConfig};
+use crate::job::context::{ActionContext, SCHEMA, write_context_atomic};
+use crate::job::state::RunMode;
 use crate::logs::{LogCollector, LogParams, LogStats};
 use crate::process::{
     ExitEvent, ExitWatcher, SpawnRequest, StopError, StopMode, StopReport, WatchOptions,
@@ -232,6 +234,7 @@ pub struct TaskSpec {
     /// 日志目录固定取 [`LogParams::dir`]，启动时注入为
     /// `CAMPUS_SENTRY_LOG_DIR`；其余路径由调用方在此提供。
     pub instance: InstanceContext,
+    service_context: bool,
 }
 
 impl TaskSpec {
@@ -247,6 +250,7 @@ impl TaskSpec {
             logs,
             watch: WatchOptions::default(),
             instance: InstanceContext::default(),
+            service_context: false,
         }
     }
 
@@ -285,6 +289,7 @@ impl TaskSpec {
                 ..WatchOptions::default()
             },
             instance: InstanceContext::from_config_task(task),
+            service_context: task.kind == crate::config::TaskKind::Service,
         }
     }
 
@@ -297,6 +302,61 @@ impl TaskSpec {
         let mut spec = Self::from_config(task);
         spec.instance = InstanceContext::for_task(task, data_dir, config_path);
         spec
+    }
+
+    pub(crate) fn instance_environment(
+        &self,
+        context: &InstanceContext,
+        instance_id: &str,
+    ) -> Vec<(OsString, OsString)> {
+        let mut env = self.env.clone();
+        push_env(&mut env, "CAMPUS_SENTRY_TASK_ID", OsStr::new(&self.id));
+        let task_name = context
+            .task_name
+            .as_deref()
+            .filter(|name| !name.is_empty())
+            .unwrap_or(&self.id);
+        push_env(&mut env, "CAMPUS_SENTRY_TASK_NAME", OsStr::new(task_name));
+        push_env(
+            &mut env,
+            "CAMPUS_SENTRY_INSTANCE_ID",
+            OsStr::new(instance_id),
+        );
+        if let Some(path) = context.heartbeat.as_ref() {
+            push_env(&mut env, "CAMPUS_SENTRY_HEARTBEAT", path.as_os_str());
+        }
+        // 日志目录来自 TaskSpec（配置已解析为绝对路径）。
+        push_env(&mut env, "CAMPUS_SENTRY_LOG_DIR", self.logs.dir.as_os_str());
+        if let Some(path) = context.data_dir.as_ref() {
+            push_env(&mut env, "CAMPUS_SENTRY_DATA_DIR", path.as_os_str());
+        }
+        if let Some(path) = context.config.as_ref() {
+            push_env(&mut env, "CAMPUS_SENTRY_CONFIG", path.as_os_str());
+        }
+        let supervisor_pid = std::process::id().to_string();
+        push_env(
+            &mut env,
+            "CAMPUS_SENTRY_SUPERVISOR_PID",
+            OsStr::new(&supervisor_pid),
+        );
+        // v1 运行时没有提权 runner（配置层 elevated 任务尚未接入），固定 0，
+        // 避免脚本误以为当前实例拥有管理员权限。
+        push_env(&mut env, "CAMPUS_SENTRY_ELEVATED", OsStr::new("0"));
+        // 2026-11-05 用户决策：单一权威。
+        // - START_REASON：每实例必有，脚本据此区分时段/手动/自动重启/开机排期；
+        // - WORK_MODE：所有实例固定 active（进程活着=应该工作）；
+        // - WINDOW_END：只有 schedule.enabled=true 且能算出结束时刻时注入，
+        //   窗口内=当前并集结束，窗口外=下一次并集结束。
+        push_env(
+            &mut env,
+            "CAMPUS_SENTRY_START_REASON",
+            OsStr::new(context.start_reason.as_str()),
+        );
+        push_env(&mut env, "CAMPUS_SENTRY_WORK_MODE", OsStr::new("active"));
+        if let Some(window_end) = context.window_end.as_deref() {
+            push_env(&mut env, "CAMPUS_SENTRY_WINDOW_END", OsStr::new(window_end));
+        }
+        env
     }
 
     /// 组装进程启动请求；`env` 由运行时按实例生成（任务 env + 保留变量）。
@@ -327,8 +387,16 @@ pub struct TaskRuntime {
     /// 最近一次启动使用的实例上下文：`start_with_context` 更新，`restart` 复用。
     /// 避免“首次用自定义 context 启动后，重启丢失 HEARTBEAT/DATA_DIR/CONFIG 注入”。
     context: Mutex<InstanceContext>,
+    service_context: Mutex<ServiceContext>,
     /// 串行化 start/stop/restart，避免并发启动或启动中被停止。
     op: Mutex<()>,
+}
+
+struct ServiceContext {
+    mode: RunMode,
+    published: Option<(PathBuf, ActionContext)>,
+    /// 上次写盘失败或模式已变但尚未发布：下一轮锁外 flush 重试。
+    dirty: bool,
 }
 
 impl TaskRuntime {
@@ -354,8 +422,122 @@ impl TaskRuntime {
             }),
             events: Mutex::new(events),
             context,
+            service_context: Mutex::new(ServiceContext {
+                mode: RunMode::Normal,
+                published: None,
+                dirty: false,
+            }),
             op: Mutex::new(()),
         }
+    }
+
+    /// 切换常驻任务的工作模式。
+    ///
+    /// **不写盘**：只更新内存中的模式并标记待发布，真正写上下文文件的
+    /// [`TaskRuntime::flush_service_context`] 由调度线程在 Engine 锁外调用，
+    /// 避免慢盘阻塞取消/快照（审查 R01）；写失败保留 dirty，下一轮重试（R07）。
+    pub(crate) fn set_service_mode(&self, mode: RunMode) {
+        let mut service = self
+            .service_context
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        if service.mode == mode && !service.dirty {
+            return;
+        }
+        service.mode = mode;
+        if service
+            .published
+            .as_ref()
+            .is_some_and(|(_, context)| context.mode != mode.as_str())
+        {
+            service.dirty = true;
+        }
+    }
+
+    /// 是否需要把服务上下文写回磁盘（调度线程据此决定是否取出锁外执行）。
+    pub(crate) fn service_context_pending(&self) -> bool {
+        self.service_context
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .dirty
+    }
+
+    /// 把当前模式与实例身份写回上下文文件；失败保留 dirty 供下一轮重试。
+    ///
+    /// 返回 `Err` 只用于日志；调用方不需要回滚模式（脚本下一轮仍会读到旧文件，
+    /// 但内存模式已是新值，重试成功后会立即一致）。
+    ///
+    /// 只在宿主层（`cfg(not(test))`）的调度线程调用；测试构建不编译那条路径。
+    #[cfg_attr(test, allow(dead_code))]
+    pub(crate) fn flush_service_context(&self) -> Result<(), String> {
+        let mut service = self
+            .service_context
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        if !service.dirty {
+            return Ok(());
+        }
+        let mode = service.mode.as_str().to_owned();
+        let Some((path, context)) = service.published.as_mut() else {
+            service.dirty = false;
+            return Ok(());
+        };
+        context.mode = mode;
+        let path = path.clone();
+        let context = context.clone();
+        match write_context_atomic(&path, &context) {
+            Ok(()) => {
+                service.dirty = false;
+                Ok(())
+            }
+            Err(error) => Err(format!("更新服务上下文失败（{}）：{error}", path.display())),
+        }
+    }
+
+    fn append_service_context(
+        &self,
+        context: &InstanceContext,
+        instance_id: &str,
+        env: &mut Vec<(OsString, OsString)>,
+    ) {
+        let Some(data_dir) = context
+            .data_dir
+            .as_ref()
+            .filter(|_| self.spec.service_context)
+        else {
+            return;
+        };
+        let mut service = self
+            .service_context
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        let dir = data_dir.join("runs").join("service").join(&self.spec.id);
+        let path = dir.join("context.json");
+        let context = ActionContext {
+            schema: SCHEMA,
+            task_id: self.spec.id.clone(),
+            run_id: instance_id.to_owned(),
+            attempt: 1,
+            instance_id: instance_id.to_owned(),
+            parent_run_id: None,
+            trigger: None,
+            phase: "service".to_owned(),
+            action: None,
+            mode: service.mode.as_str().to_owned(),
+            result_path: None,
+        };
+        // 首次发布失败不阻止启动：路径稳定，下一轮 flush 会补齐文件（R07）。
+        service.dirty = true;
+        if fs::create_dir_all(&dir)
+            .and_then(|()| write_context_atomic(&path, &context))
+            .is_ok()
+        {
+            service.dirty = false;
+        } else {
+            tracing::warn!(task = %self.spec.id, path = %path.display(), "写入服务上下文失败，稍后重试");
+        }
+        push_env(env, "CAMPUS_SENTRY_CONTEXT", path.as_os_str());
+        service.published = Some((path, context));
     }
 
     /// 最近一次启动使用的实例上下文。
@@ -553,7 +735,8 @@ impl TaskRuntime {
         }
 
         // 3. 创建进程：任务 env 在前、保留变量在后，进程层按同名后者胜出。
-        let env = self.instance_environment(context, &instance_id);
+        let mut env = self.spec.instance_environment(context, &instance_id);
+        self.append_service_context(context, &instance_id, &mut env);
         let mut child = match spawn(self.spec.spawn_request(env)) {
             Ok(child) => child,
             Err(error) => {
@@ -770,65 +953,6 @@ impl TaskRuntime {
     ///
     /// 保留变量追加在任务 env 之后；进程层（[`crate::process::build_environment_block`]）
     /// 按大小写不敏感的同名覆盖处理，因此任务 env 无法覆盖它们。
-    fn instance_environment(
-        &self,
-        context: &InstanceContext,
-        instance_id: &str,
-    ) -> Vec<(OsString, OsString)> {
-        let mut env = self.spec.env.clone();
-        push_env(&mut env, "CAMPUS_SENTRY_TASK_ID", OsStr::new(&self.spec.id));
-        let task_name = context
-            .task_name
-            .as_deref()
-            .filter(|name| !name.is_empty())
-            .unwrap_or(&self.spec.id);
-        push_env(&mut env, "CAMPUS_SENTRY_TASK_NAME", OsStr::new(task_name));
-        push_env(
-            &mut env,
-            "CAMPUS_SENTRY_INSTANCE_ID",
-            OsStr::new(instance_id),
-        );
-        if let Some(path) = context.heartbeat.as_ref() {
-            push_env(&mut env, "CAMPUS_SENTRY_HEARTBEAT", path.as_os_str());
-        }
-        // 日志目录来自 TaskSpec（配置已解析为绝对路径）。
-        push_env(
-            &mut env,
-            "CAMPUS_SENTRY_LOG_DIR",
-            self.spec.logs.dir.as_os_str(),
-        );
-        if let Some(path) = context.data_dir.as_ref() {
-            push_env(&mut env, "CAMPUS_SENTRY_DATA_DIR", path.as_os_str());
-        }
-        if let Some(path) = context.config.as_ref() {
-            push_env(&mut env, "CAMPUS_SENTRY_CONFIG", path.as_os_str());
-        }
-        let supervisor_pid = std::process::id().to_string();
-        push_env(
-            &mut env,
-            "CAMPUS_SENTRY_SUPERVISOR_PID",
-            OsStr::new(&supervisor_pid),
-        );
-        // v1 运行时没有提权 runner（配置层 elevated 任务尚未接入），固定 0，
-        // 避免脚本误以为当前实例拥有管理员权限。
-        push_env(&mut env, "CAMPUS_SENTRY_ELEVATED", OsStr::new("0"));
-        // 2026-11-05 用户决策：单一权威。
-        // - START_REASON：每实例必有，脚本据此区分时段/手动/自动重启/开机排期；
-        // - WORK_MODE：所有实例固定 active（进程活着=应该工作）；
-        // - WINDOW_END：只有 schedule.enabled=true 且能算出结束时刻时注入，
-        //   窗口内=当前并集结束，窗口外=下一次并集结束。
-        push_env(
-            &mut env,
-            "CAMPUS_SENTRY_START_REASON",
-            OsStr::new(context.start_reason.as_str()),
-        );
-        push_env(&mut env, "CAMPUS_SENTRY_WORK_MODE", OsStr::new("active"));
-        if let Some(window_end) = context.window_end.as_deref() {
-            push_env(&mut env, "CAMPUS_SENTRY_WINDOW_END", OsStr::new(window_end));
-        }
-        env
-    }
-
     /// 删除上一实例可能留下的心跳文件；失败返回可诊断说明（不阻止启动）。
     fn clear_old_heartbeat(&self, context: &InstanceContext) -> Option<String> {
         let path = context.heartbeat.as_ref()?;
@@ -1143,7 +1267,7 @@ fn push_env(env: &mut Vec<(OsString, OsString)>, key: &str, value: &OsStr) {
 }
 
 /// 生成进程内唯一实例 id（任务 id + 序号 + 纳秒时间戳）。
-fn next_instance_id(task_id: &str) -> String {
+pub(crate) fn next_instance_id(task_id: &str) -> String {
     let sequence = INSTANCE_SEQ.fetch_add(1, Ordering::Relaxed);
     let nanos = SystemTime::now()
         .duration_since(UNIX_EPOCH)

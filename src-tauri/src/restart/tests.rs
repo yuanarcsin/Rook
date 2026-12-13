@@ -532,27 +532,80 @@ fn always_clean_exit_does_not_trip_breaker() {
 }
 
 #[test]
-fn never_pauses_on_any_exit() {
+fn never_accepts_success_before_and_after_readiness() {
     let base = Instant::now();
-    let mut machine = machine(RestartMode::Never);
-    start_running(&mut machine, base);
-
-    assert_eq!(
-        machine.handle(
-            RestartEvent::Exited {
-                code: 0,
-                clean: true
-            },
-            base + ms(100)
-        ),
-        Decision::Paused {
-            reason: Reason::CrashNoRestart
+    for ready in [false, true] {
+        let mut machine = machine(RestartMode::Never);
+        machine.handle(RestartEvent::StartRequested, base);
+        if ready {
+            machine.handle(RestartEvent::Started, base);
         }
-    );
+        assert_eq!(
+            machine.handle(
+                RestartEvent::Exited {
+                    code: 0,
+                    clean: true
+                },
+                base + ms(100)
+            ),
+            Decision::Stopped {
+                reason: Reason::CleanExit
+            }
+        );
+        assert_eq!(machine.intent(), Intent::Stopped);
+        assert_eq!(machine.status(), RestartStatus::Stopped);
+        assert_eq!(machine.paused_reason(), None);
+        assert_eq!(machine.consecutive_failures(), 0);
+        assert_eq!(machine.next_retry_at(), None);
+    }
+}
+
+#[test]
+fn never_pauses_failures_and_still_accepts_manual_retry() {
+    let base = Instant::now();
+    for failure in [
+        RestartEvent::StartFailed,
+        RestartEvent::HealthFailed,
+        RestartEvent::Exited {
+            code: 7,
+            clean: false,
+        },
+    ] {
+        let mut machine = machine(RestartMode::Never);
+        if matches!(failure, RestartEvent::StartFailed) {
+            machine.handle(RestartEvent::StartRequested, base);
+        } else {
+            start_running(&mut machine, base);
+        }
+        assert_eq!(
+            machine.handle(failure, base + ms(100)),
+            Decision::Paused {
+                reason: Reason::CrashNoRestart
+            },
+        );
+        machine.handle(RestartEvent::Tick, base + ms(60_000));
+        assert_eq!(machine.status(), RestartStatus::Paused);
+        assert_eq!(machine.intent(), Intent::Paused);
+        assert_eq!(machine.paused_reason(), Some(Reason::CrashNoRestart));
+        assert_eq!(machine.consecutive_failures(), 1);
+        assert_eq!(machine.next_retry_at(), None);
+        start_running(&mut machine, base + ms(90_000));
+        assert_eq!(machine.consecutive_failures(), 0);
+    }
+}
+
+#[test]
+fn never_does_not_restore_a_retry_from_an_earlier_policy() {
+    let base = Instant::now();
+    let mut prior = machine(RestartMode::OnFailure);
+    prior.handle(RestartEvent::StartRequested, base);
+    prior.handle(RestartEvent::StartFailed, base);
+    assert_eq!(prior.status(), RestartStatus::Backoff);
+
+    let mut machine = Machine::restore(policy(RestartMode::Never), FixedRandom(0.5), prior.seed());
+    machine.handle(RestartEvent::Tick, base + ms(60_000));
     assert_eq!(machine.status(), RestartStatus::Paused);
-    assert_eq!(machine.intent(), Intent::Paused);
     assert_eq!(machine.paused_reason(), Some(Reason::CrashNoRestart));
-    assert_eq!(machine.consecutive_failures(), 0);
     assert_eq!(machine.next_retry_at(), None);
 }
 

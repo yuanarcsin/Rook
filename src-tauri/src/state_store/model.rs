@@ -21,9 +21,12 @@
 
 use std::collections::BTreeMap;
 use std::fmt;
+use std::path::PathBuf;
 
 use chrono::{DateTime, SecondsFormat, Utc};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
+
+use crate::job::state::{Outcome, Phase, RunClose, RunMode, RunRecord, TriggerSource};
 
 /// 当前支持的 state.json schema 版本（与 docs/03 §10 对齐）。
 pub const SCHEMA_VERSION: i64 = 1;
@@ -158,7 +161,7 @@ pub enum PausedReason {
     RestartBudget,
     /// 需要人工处理（心跳 status / 退出码 / 已持久化）。
     NeedsHuman,
-    /// `restart.mode = never` 时进程退出。
+    /// `restart.mode = never` 时脚本运行失败。
     CrashNoRestart,
     /// 用户显式暂停。
     UserPause,
@@ -401,6 +404,21 @@ pub struct PersistedState {
     pub ui: UiState,
     /// 应用级会话标记（干净退出/异常退出识别）。
     pub app_session: AppSession,
+    /// 未结束的尝试，键为 run_id。
+    #[serde(default)]
+    pub runs: BTreeMap<String, RunRecord>,
+    /// 最近关闭的尝试，按 closed_at 倒序，最多 50 条。
+    #[serde(default)]
+    pub recent_runs: Vec<RunCloseRecord>,
+    /// 已提交过的最高运行序号，历史轮转后继续保留。
+    #[serde(default)]
+    pub run_seq: u64,
+    /// 触发去重键与首次提交时间。
+    #[serde(default)]
+    pub run_dedup: BTreeMap<String, Timestamp>,
+    /// 已消费的时段键与首次提交时间。
+    #[serde(default)]
+    pub consumed_windows: BTreeMap<String, Timestamp>,
 }
 
 impl Default for PersistedState {
@@ -411,14 +429,178 @@ impl Default for PersistedState {
             window: WindowState::default(),
             ui: UiState::default(),
             app_session: AppSession::default(),
+            runs: BTreeMap::new(),
+            recent_runs: Vec::new(),
+            run_seq: 0,
+            run_dedup: BTreeMap::new(),
+            consumed_windows: BTreeMap::new(),
+        }
+    }
+}
+
+/// 已关闭尝试。磁盘字段使用 snake_case，结局和模式使用字符串，
+/// trigger 以 kind 标识来源。时间仍为 UTC RFC-3339。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RunCloseRecord {
+    pub run_id: String,
+    pub task_id: String,
+    pub attempt: u32,
+    pub parent_run_id: Option<String>,
+    pub trigger: TriggerSource,
+    pub outcome: Outcome,
+    pub reason: String,
+    pub message: Option<String>,
+    pub failed_action: Option<String>,
+    pub exit_code: Option<u32>,
+    pub started_at: Option<Timestamp>,
+    pub closed_at: Timestamp,
+    pub log_dir: Option<PathBuf>,
+    pub mode: RunMode,
+    pub steps_done: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub action_results: Vec<crate::job::state::RunActionResult>,
+    pub created_at: Timestamp,
+    pub last_instance_id: Option<String>,
+    pub code: Option<String>,
+    pub failure_stage: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub config_revision: Option<String>,
+    /// 手动作业的操作去重键（审查 R02）；自动触发为 None。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub operation_key: Option<String>,
+}
+
+impl RunCloseRecord {
+    fn from_closed(record: &RunRecord, close: &RunClose) -> Self {
+        Self {
+            run_id: record.run_id.clone(),
+            task_id: record.task_id.clone(),
+            attempt: record.attempt,
+            parent_run_id: record.parent_run_id.clone(),
+            trigger: record.trigger.clone(),
+            outcome: close.outcome,
+            reason: close.reason.clone(),
+            message: close.message.clone(),
+            failed_action: close.failed_action.clone(),
+            exit_code: close.exit_code,
+            started_at: record.started_at,
+            closed_at: close.at,
+            log_dir: record.log_dir.clone(),
+            mode: record.mode,
+            steps_done: record.steps_done.clone(),
+            action_results: record.action_results.clone(),
+            created_at: record.created_at,
+            last_instance_id: record.last_instance_id.clone(),
+            code: close.code.clone(),
+            failure_stage: close.failure_stage.clone(),
+            config_revision: record.config_revision.clone(),
+            operation_key: record.operation_key.clone(),
+        }
+    }
+
+    pub fn to_run_record(&self) -> RunRecord {
+        RunRecord {
+            run_id: self.run_id.clone(),
+            task_id: self.task_id.clone(),
+            attempt: self.attempt,
+            parent_run_id: self.parent_run_id.clone(),
+            trigger: self.trigger.clone(),
+            phase: Phase::Closed,
+            mode: self.mode,
+            steps_done: self.steps_done.clone(),
+            action_results: self.action_results.clone(),
+            current_action: None,
+            last_instance_id: self.last_instance_id.clone(),
+            created_at: self.created_at,
+            started_at: self.started_at,
+            deadline_at: None,
+            waiting_reason: None,
+            resume_at: None,
+            defer_override: false,
+            dispatched: false,
+            close: Some(RunClose {
+                outcome: self.outcome,
+                reason: self.reason.clone(),
+                message: self.message.clone(),
+                failed_action: self.failed_action.clone(),
+                exit_code: self.exit_code,
+                at: self.closed_at,
+                code: self.code.clone(),
+                failure_stage: self.failure_stage.clone(),
+            }),
+            log_dir: self.log_dir.clone(),
+            execution_key: None,
+            config_revision: self.config_revision.clone(),
+            operation_key: self.operation_key.clone(),
+            cancel_requested: false,
+            night_deferred: false,
         }
     }
 }
 
 impl PersistedState {
+    /// 更新活动记录或原子地将已关闭尝试移入近期历史。
+    pub fn record_run(&mut self, record: &RunRecord) {
+        if let Some(close) = &record.close {
+            self.runs.remove(&record.run_id);
+            self.recent_runs
+                .insert(0, RunCloseRecord::from_closed(record, close));
+            self.recent_runs
+                .sort_by_key(|run| std::cmp::Reverse(run.closed_at));
+            self.recent_runs.truncate(50);
+        } else {
+            self.runs.insert(record.run_id.clone(), record.clone());
+        }
+    }
+
     /// 按 id 读取任务状态。
     pub fn task(&self, id: &str) -> Option<&TaskState> {
         self.tasks.get(id)
+    }
+
+    /// 淘汰过期的去重信息与窗口消费记录（审查 R04）。
+    ///
+    /// 去重键只需要覆盖“可能重放”的时间窗：父运行一旦早于 `retain_days`，
+    /// 不可能再有同一次触发被重发；窗口消费记录同理。仍在等待/运行的关系
+    /// 一律保留（否则恢复后可能重复派发）。返回删除的条目数。
+    pub fn prune_history(&mut self, now: Timestamp, retain_days: u32) -> usize {
+        if retain_days == 0 {
+            return 0;
+        }
+        let Some(cutoff) = now
+            .datetime()
+            .checked_sub_signed(chrono::TimeDelta::days(i64::from(retain_days)))
+            .map(Timestamp::new)
+        else {
+            return 0;
+        };
+        let active: std::collections::HashSet<String> =
+            self.active_dedup_keys().into_iter().collect();
+        let before = self.run_dedup.len() + self.consumed_windows.len();
+        self.run_dedup
+            .retain(|key, at| *at >= cutoff || active.contains(key));
+        self.consumed_windows.retain(|key, at| {
+            *at >= cutoff
+                || self
+                    .runs
+                    .values()
+                    .any(|run| key.starts_with(&format!("{}:", run.task_id)))
+        });
+        before - (self.run_dedup.len() + self.consumed_windows.len())
+    }
+
+    /// 仍未关闭的运行对应的去重键（任何淘汰都必须保留这些）。
+    ///
+    /// 键格式与 `stage_downstreams` 一致：派生运行是 `{parent_run_id}:{child_task_id}`。
+    pub fn active_dedup_keys(&self) -> Vec<String> {
+        self.runs
+            .values()
+            .filter_map(|run| {
+                run.parent_run_id
+                    .as_ref()
+                    .map(|parent| format!("{parent}:{}", run.task_id))
+            })
+            .collect()
     }
 
     /// 按 id 取任务状态；不存在时插入默认值。

@@ -9,7 +9,8 @@ import {
   shouldAutoScroll,
   shouldClearLoading,
   shouldPoll,
-  shouldResetFollow,
+  nextMatch,
+  splitLogPrefix,
 } from "$lib/utils/log-poll";
 
 describe("请求序号", () => {
@@ -43,15 +44,32 @@ describe("轮询与滚动判定", () => {
     expect(shouldAutoScroll(true, false)).toBe(false);
   });
 
-  it("文件标识变化时重置跟随，首屏不算切换", () => {
-    expect(shouldResetFollow(null, "a.log")).toBe(false);
-    expect(shouldResetFollow("a.log", "a.log")).toBe(false);
-    expect(shouldResetFollow("a.log", "b.log")).toBe(true);
+  it("未选中时，正向从第一行、反向从末行开始，并循环定位", () => {
+    expect(nextMatch(-1, 3, 1)).toBe(0);
+    expect(nextMatch(-1, 3, -1)).toBe(2);
+    expect(nextMatch(2, 3, 1)).toBe(0);
+    expect(nextMatch(0, 3, -1)).toBe(2);
+    expect(nextMatch(2, 0, -1)).toBe(-1);
   });
 
   it("轮询间隔与行数选项保持原值", () => {
     expect(LOG_POLL_MS).toBe(2000);
     expect(TAIL_OPTIONS).toEqual([100, 200, 500, 1000]);
+  });
+});
+
+describe("识别脚本自行输出的日志前缀", () => {
+  it("支持常见时间字符、毫秒和时区，保留原样缩进", () => {
+    for (const time of ["2026-12-12 14:12:00  ", "2026-12-12T06:12:00.000Z ", "14:12:00+08:00\t"]) {
+      expect(splitLogPrefix(time + "[ERROR] 失败")).toEqual({ time, message: "[ERROR] 失败", tone: "danger" });
+    }
+  });
+
+  it("区分警告与普通输出，没有明确级别时不猜测", () => {
+    expect(splitLogPrefix("Warning: ding").tone).toBe("warn");
+    for (const message of ["", "  保留缩进", "errorless", "0 errors", "<img src=x>"]) {
+      expect(splitLogPrefix(message)).toEqual({ time: "", message, tone: "" });
+    }
   });
 });
 

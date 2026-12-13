@@ -3,17 +3,23 @@
   export type IconName =
     | "bell"
     | "console"
+    | "workflow"
     | "logs"
     | "settings"
     | "terminal"
     | "chevron-right"
     | "plus"
+    | "minus"
+    | "fit"
+    | "arrange"
+    | "check"
     | "more"
     | "close"
     | "chevron"
     | "external"
     | "copy"
     | "refresh"
+    | "pause"
     | "play"
     | "stop"
     | "search"
@@ -21,6 +27,9 @@
     | "user"
     | "info"
     | "clock"
+    | "moon"
+    | "activity"
+    | "sun"
     | "folder"
     | "file"
     | "plug"
@@ -55,9 +64,15 @@
   aria-hidden="true"
 >
   {#if name === "console"}
-    <path d="M4.4 14.2a5.8 5.8 0 0 1 11.2 0" />
-    <path d="M10 14.2 12.9 10.5" />
-    <circle cx="10" cy="14.2" r="1.1" fill="currentColor" stroke="none" />
+    <rect x="2.6" y="2.9" width="5.8" height="5.8" rx="1.5" />
+    <rect x="11.6" y="2.9" width="5.8" height="5.8" rx="1.5" />
+    <rect x="2.6" y="11.3" width="5.8" height="5.8" rx="1.5" />
+    <rect x="11.6" y="11.3" width="5.8" height="5.8" rx="1.5" />
+  {:else if name === "workflow"}
+    <rect x="2.7" y="7.9" width="4.2" height="4.2" rx="1" />
+    <rect x="13.1" y="3.6" width="4.2" height="4.2" rx="1" />
+    <rect x="13.1" y="12.2" width="4.2" height="4.2" rx="1" />
+    <path d="M6.9 10h3.3M13.1 5.7h-2.9v8.6h2.9" />
   {:else if name === "logs"}
     <path d="M5.6 3.6h5.9L15 7v9.4H5.6Z" />
     <path d="M11.5 3.6V7H15" />
@@ -75,6 +90,17 @@
   {:else if name === "bell"}
     <path d="M5.4 8.4a4.6 4.6 0 0 1 9.2 0c0 2.8.8 4.1 1.4 4.8H4c.6-.7 1.4-2 1.4-4.8Z" />
     <path d="M8.3 16a1.8 1.8 0 0 0 3.4 0" />
+  {:else if name === "fit"}
+    <path d="M3 7V4a1 1 0 0 1 1-1h3m6 0h3a1 1 0 0 1 1 1v3m0 6v3a1 1 0 0 1-1 1h-3M7 17H4a1 1 0 0 1-1-1v-3" />
+  {:else if name === "arrange"}
+    <rect x="2.4" y="7.5" width="5.4" height="5" rx="1.3" />
+    <rect x="12.2" y="2.6" width="5.4" height="5" rx="1.3" />
+    <rect x="12.2" y="12.4" width="5.4" height="5" rx="1.3" />
+    <path d="M7.8 10H10M12.2 5.1H10v9.8h2.2" />
+  {:else if name === "check"}
+    <path d="m3.7 10.2 4 4.1 8.6-8.7" />
+  {:else if name === "minus"}
+    <path d="M4.5 10h11" />
   {:else if name === "plus"}
     <path d="M10 4.5v11M4.5 10h11" />
   {:else if name === "more"}
@@ -96,9 +122,11 @@
     <path d="M15.6 8.2A6 6 0 1 0 16 11.4" />
     <path d="M15.8 4.4v3.9h-3.9" />
   {:else if name === "play"}
-    <path d="M7 5.4 14.4 10 7 14.6Z" />
+    <path d="M6 4.4Q6 3.2 7.2 3.9L16 9.2Q17.2 10 16 10.8L7.2 16.1Q6 16.8 6 15.6Z" fill="currentColor" stroke="none" />
+  {:else if name === "pause"}
+    <path d="M7 5v10M13 5v10" stroke-width="2.7" />
   {:else if name === "stop"}
-    <rect x="6" y="6" width="8" height="8" rx="1.4" />
+    <rect x="4.7" y="4.7" width="10.6" height="10.6" rx="2" fill="currentColor" stroke="none" />
   {:else if name === "search"}
     <circle cx="9" cy="9" r="4.7" />
     <path d="m12.6 12.6 3 3" />
@@ -116,6 +144,14 @@
   {:else if name === "clock"}
     <circle cx="10" cy="10" r="6.6" />
     <path d="M10 6.2V10l2.6 1.6" />
+  {:else if name === "moon"}
+    <path d="M16.7 11.8A6.7 6.7 0 0 1 8.2 3.3a6.8 6.8 0 1 0 8.5 8.5Z" />
+    <path d="M14.5 3.8v3.6M12.7 5.6h3.6" />
+  {:else if name === "activity"}
+    <path d="M2.8 10h3.1l2-4.4 3.2 8.8 2.1-4.4h4" />
+  {:else if name === "sun"}
+    <circle cx="10" cy="10" r="3.1" />
+    <path d="M10 2.8v1.8m0 10.8v1.8M2.8 10h1.8m10.8 0h1.8M4.9 4.9l1.3 1.3m7.6 7.6 1.3 1.3M4.9 15.1l1.3-1.3m7.6-7.6 1.3-1.3" />
   {:else if name === "folder"}
     <path d="M3.5 6.4a1 1 0 0 1 1-1h3l1.4 1.6h6.6a1 1 0 0 1 1 1v6.6a1 1 0 0 1-1 1h-11a1 1 0 0 1-1-1Z" />
   {:else if name === "file"}

@@ -111,7 +111,7 @@ pub enum Reason {
     StartRequested,
     /// 进程创建成功。
     Spawned,
-    /// 正常退出（退出码 0）且 `on-failure`。
+    /// 正常退出（退出码 0）。
     CleanExit,
     /// 异常退出。
     ProcessExit,
@@ -127,7 +127,7 @@ pub enum Reason {
     CrashLoop,
     /// 窗口内启动次数达到上限（`restart_budget`）。
     RestartBudget,
-    /// `mode = never` 时进程退出。
+    /// `mode = never` 时启动、运行或健康检查失败。
     CrashNoRestart,
     /// 需要人工处理（心跳 status / 退出码 / 已持久化）。
     NeedsHuman,
@@ -342,8 +342,35 @@ impl<R: RandomSource> RestartMachine<R> {
             machine.status = RestartStatus::Backoff;
             machine.next_retry_at = Some(at);
             machine.intent = Intent::Running;
+            machine.cancel_disabled_retry(false);
         }
         machine
+    }
+
+    /// 没有活进程时热更新策略，保留尚未消费的启动/退出事件和启动限速窗口。
+    /// 返回 true 表示当前重试被新策略取消，调用方需要一并撤销排期。
+    pub(crate) fn update_idle_policy(
+        &mut self,
+        policy: RestartPolicy,
+        pending_start: bool,
+    ) -> bool {
+        self.policy = policy;
+        self.cancel_disabled_retry(pending_start)
+    }
+
+    fn cancel_disabled_retry(&mut self, pending_start: bool) -> bool {
+        // 到期但仍在等待上游的重试，已经进入 Starting 且不再带 next_retry_at。
+        let retry = self.status == RestartStatus::Backoff
+            || (pending_start && self.last_reason == Some(Reason::BackoffElapsed));
+        if self.policy.mode != RestartMode::Never || !retry {
+            return false;
+        }
+        self.next_retry_at = None;
+        self.status = RestartStatus::Paused;
+        self.paused_reason = Some(Reason::CrashNoRestart);
+        self.last_reason = self.paused_reason;
+        self.intent = Intent::Paused;
+        true
     }
 
     /// 当前状态机快照的持久化种子（配置重载重建时保留暂停/退避记忆）。
@@ -581,9 +608,8 @@ impl<R: RandomSource> RestartMachine<R> {
         }
 
         match self.policy.mode {
-            RestartMode::Never => self.pause(now, Reason::CrashNoRestart),
-            // on-failure + clean：本轮正常完成，意图转为 stopped。
-            RestartMode::OnFailure if clean => {
+            // 短脚本常在启动宽限结束前就成功退出，不需要等待就绪或发出故障通知。
+            RestartMode::OnFailure | RestartMode::Never if clean => {
                 self.intent = Intent::Stopped;
                 self.status = RestartStatus::Stopped;
                 self.next_retry_at = None;
@@ -826,9 +852,12 @@ impl<R: RandomSource> RestartMachine<R> {
         self.start_history.len() >= self.policy.max_starts_in_window as usize
     }
 
-    /// 失败计数 +1；达到上限则 paused(crash_loop)，否则进入 backoff。
+    /// 进程退出、启动失败和健康失败共享同一道重启策略检查。
     fn fail_and_backoff(&mut self, now: Instant, reason: Reason) -> Decision {
         self.consecutive_failures = self.consecutive_failures.saturating_add(1);
+        if self.policy.mode == RestartMode::Never {
+            return self.pause(now, Reason::CrashNoRestart);
+        }
         if self.policy.max_consecutive_failures > 0
             && self.consecutive_failures >= self.policy.max_consecutive_failures
         {

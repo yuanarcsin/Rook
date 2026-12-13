@@ -1,5 +1,4 @@
 <script lang="ts">
-  // 设置：常规、文件、维护三组。所有状态只读展示，写入动作都指向明确按钮。
   import { onMount } from "svelte";
   import { BRAND } from "$lib/brand";
   import { app } from "$lib/state/app.svelte";
@@ -22,14 +21,21 @@
   } from "$lib/utils/task-utils";
   import GlobalBanners from "../shell/GlobalBanners.svelte";
   import PageHeader from "../shell/PageHeader.svelte";
+  import Icon from "../ui/Icon.svelte";
+  import NightModeSettings from "./NightModeSettings.svelte";
+  import SettingsRow from "./SettingsRow.svelte";
+  import SettingsSection from "./SettingsSection.svelte";
+
+  type Directory = "logs" | "data" | "config_dir";
+  type CopyTarget = Directory | "diagnostics";
 
   let autostart = $state<Loaded<AutostartStatus>>({ status: null, error: null });
-  let autostartLoading = $state(true);
+  let autostartLoading = $state(false);
   let toast = $state<Loaded<ToastStatus>>({ status: null, error: null });
   let toastBusy = $state(false);
   let toastNotice = $state<string | null>(null);
-  let copied = $state<string | null>(null);
-  let openError = $state<string | null>(null);
+  let copied = $state<{ target: CopyTarget; message: string; ok: boolean } | null>(null);
+  let openError = $state<{ target: Directory; message: string } | null>(null);
   let reloadError = $state<string | null>(null);
   let diagnostics = $state<DiagnosticsResult | null>(null);
   let diagnosticsError = $state<string | null>(null);
@@ -43,12 +49,13 @@
   };
 
   const themeOptions = [
-    { value: "system", label: "跟随系统" },
     { value: "light", label: "浅色" },
     { value: "dark", label: "深色" },
+    { value: "system", label: "跟随系统" },
   ] as const;
 
   let watch = $derived(app.snapshot?.configWatch ?? null);
+  let toastLoading = $derived(!toast.status && !toast.error);
 
   onMount(() => {
     void refreshAutostart();
@@ -56,6 +63,7 @@
   });
 
   async function refreshAutostart() {
+    if (autostartLoading) return;
     autostartLoading = true;
     autostart = await loadAutostartStatus();
     autostartLoading = false;
@@ -66,7 +74,7 @@
   }
 
   async function testNotify() {
-    if (toastBusy) return;
+    if (toastBusy || toastLoading) return;
     toastBusy = true;
     toastNotice = null;
     const result = await sendTestToast();
@@ -77,23 +85,23 @@
     toastBusy = false;
   }
 
-  async function copy(text: string, label: string) {
-    if (text.length === 0) return;
-    copied = (await copyText(text))
-      ? "已复制" + label + "。"
-      : "复制" + label + "失败，请手动选择后复制。";
+  async function copy(target: CopyTarget, path: string) {
+    if (!path) return;
+    const ok = await copyText(path);
+    copied = { target, message: ok ? "已复制路径。" : "复制失败，请手动选择路径。", ok };
   }
 
-  async function open(kind: "logs" | "data" | "config_dir") {
+  async function open(kind: Directory) {
     openError = null;
     try {
       await openDirectory(kind);
     } catch (failure) {
-      openError = errorMessage(failure);
+      openError = { target: kind, message: errorMessage(failure) };
     }
   }
 
   async function reload() {
+    if (app.busy) return;
     reloadError = null;
     try {
       await reloadFromDisk();
@@ -117,225 +125,361 @@
   }
 
   function openEvents() {
+    app.logRunId = null;
     app.logSegment = "event";
     app.setView("logs");
   }
 </script>
 
-<div class="page page-narrow">
-  <PageHeader title="设置" lead="所有设置都保存在本地配置文件里；这里只展示状态与入口。" />
-  <GlobalBanners />
+<div class="page">
+  <div class="settings-content">
+    <PageHeader title="设置" />
+    <GlobalBanners />
 
-  {#if copied}<p class="field-hint" role="status">{copied}</p>{/if}
-  {#if openError}<p class="field-error" role="alert">打开目录失败：{openError}</p>{/if}
-  {#if reloadError}<p class="field-error" role="alert">重新加载失败：{reloadError}</p>{/if}
-
-  <div class="settings-stack">
-    <section class="group" aria-label="常规">
-      <div class="group-head">
-        <h2 class="group-title">常规</h2>
-        <span class="group-note">外观、启动与通知</span>
+    <SettingsSection id="settings-theme-title" title="外观">
+      <div class="theme-options" role="radiogroup" aria-labelledby="settings-theme-title">
+        {#each themeOptions as option (option.value)}
+          <label>
+            <input
+              type="radio"
+              name="settings-theme"
+              value={option.value}
+              checked={app.themePref === option.value}
+              onchange={() => app.setThemePref(option.value)}
+            />
+            <span class="preview" aria-hidden="true">
+              {#each (option.value === "system" ? ["light", "dark"] : [option.value]) as palette}
+                <span class="sample" class:dark={palette === "dark"}>
+                  <span class="mini-app">
+                    <span class="mini-rail"></span>
+                    <span class="mini-content"><i></i><i></i><i></i></span>
+                  </span>
+                </span>
+              {/each}
+            </span>
+            <span>{option.label}</span>
+          </label>
+        {/each}
       </div>
+    </SettingsSection>
 
-      <div class="setting-row">
-        <div class="setting-text">
-          <div class="setting-title">外观</div>
-          <div class="setting-desc">跟随系统，或固定浅色/深色；只影响本机界面，不写入配置文件。</div>
-        </div>
-        <div class="setting-control">
-          <div class="segmented" role="group" aria-label="外观主题">
-            {#each themeOptions as option (option.value)}
-              <button
-                type="button"
-                aria-pressed={app.themePref === option.value}
-                onclick={() => app.setThemePref(option.value)}
-              >
-                {option.label}
-              </button>
-            {/each}
-          </div>
-        </div>
-      </div>
+    {#if app.snapshot && !app.snapshot.configError}
+      <NightModeSettings night={app.snapshot.night} revision={app.snapshot.configRevision} />
+    {/if}
 
-      <div class="setting-row">
-        <div class="setting-text">
-          <div class="setting-title">
-            开机自启
-            {#if !autostartLoading}
-              <span class="tag">
-                {autostart.error
-                  ? "读取失败"
-                  : autostart.status
-                    ? autostartLabel(autostart.status)
-                    : "—"}
-              </span>
-            {/if}
-          </div>
-          <div class="setting-desc">
-            {#if autostart.error}
-              {autostart.error}
-            {:else if autostart.status}
-              {autostartModeLabel[autostart.status.mode] ?? autostart.status.mode}
-              {#if autostart.status.expectedValue}
-                · <code class="path-text">{autostart.status.expectedValue}</code>
-              {/if}
+    <SettingsSection id="settings-general" title="系统">
+      <SettingsRow icon="power" title="开机自启">
+        {#snippet description()}
+          {#if autostartLoading}
+            正在读取启动设置…
+          {:else if autostart.error}
+            <p class="tone-bad" role="alert">{autostart.error}</p>
+          {:else if autostart.status}
+            {#if autostart.status.error}
+              <p class="tone-bad" role="alert">{autostart.status.error}</p>
             {:else}
-              只读注册表状态；启动流程按配置同步 Run 键。
+              <p title={autostartModeLabel[autostart.status.mode] ?? autostart.status.mode}>{autostartLabel(autostart.status)}</p>
             {/if}
-          </div>
-        </div>
-        <div class="setting-control">
-          <button type="button" class="btn btn-sm btn-ghost" onclick={() => void refreshAutostart()} disabled={autostartLoading}>
+            {#if autostart.status.expectedValue && !autostart.status.matches}
+              <code class="path-text">{autostart.status.expectedValue}</code>
+            {/if}
+          {/if}
+        {/snippet}
+        {#snippet actions()}
+          <button type="button" class="btn btn-secondary" onclick={() => void refreshAutostart()} aria-disabled={autostartLoading}>
             {autostartLoading ? "读取中…" : "刷新"}
           </button>
-        </div>
-      </div>
+        {/snippet}
+      </SettingsRow>
 
-      <div class="setting-row">
-        <div class="setting-text">
-          <div class="setting-title">
-            系统通知
-            {#if toast.status}
-              <span class="tag {toast.status.available ? "tag-ok" : "tag-bad"}">
-                {toast.status.available ? "可用" : "不可用"}
-              </span>
-            {/if}
-          </div>
-          <div class="setting-desc">
-            {#if toast.error}
-              {toast.error}
-            {:else if toast.status}
-              {#if toast.status.available}
-                使用开始菜单快捷方式作为通知身份；缺失时自动降级为应用内提示。
-              {:else}
-                {toast.status.reason ?? "系统通知不可用"}
-              {/if}
-            {:else}
-              读取中…
-            {/if}
-            {#if toastNotice} · {toastNotice}{/if}
-          </div>
-        </div>
-        <div class="setting-control">
-          <button
-            type="button"
-            class="btn btn-sm btn-secondary"
-            onclick={() => void testNotify()}
-            disabled={toastBusy || toast.status === null}
-          >
-            {toastBusy ? "发送中…" : "发送测试通知"}
+      <SettingsRow icon="bell" title="系统通知">
+        {#snippet description()}
+          {#if toast.error}
+            <p class="tone-bad" role="alert">{toast.error}</p>
+          {:else if toast.status}
+            {toast.status.available ? "Windows 通知可用" : toast.status.reason ?? "Windows 通知不可用"}
+          {:else}
+            正在读取通知状态…
+          {/if}
+          {#if toastNotice}<p class="tone-ok" role="status">{toastNotice}</p>{/if}
+        {/snippet}
+        {#snippet actions()}
+          <button type="button" class="btn btn-secondary" onclick={() => void testNotify()} aria-disabled={toastBusy || toastLoading}>
+            {toastBusy ? "发送中…" : "测试通知"}
           </button>
-        </div>
-      </div>
+        {/snippet}
+      </SettingsRow>
 
-      <div class="setting-row">
-        <div class="setting-text">
-          <div class="setting-title">
-            配置自动重载
-            <span class="tag">{watch ? watchLabel[watch.state] ?? watch.state : "—"}</span>
-          </div>
-          <div class="setting-desc">
-            {#if watch}
-              watch_config = {watch.enabled ? "true" : "false"} · 上次重载 {formatTimestamp(watch.lastReloadAt)}
-              {#if watch.lastError}
-                · <span class="tone-bad">{watch.lastError.file}:{watch.lastError.line} {watch.lastError.message}</span>
-              {/if}
-            {:else}
-              读取中…
+    </SettingsSection>
+
+    {#snippet pathFeedback(target: CopyTarget)}
+      {#if copied?.target === target}
+        <p class={copied.ok ? "tone-ok" : "tone-bad"} role={copied.ok ? "status" : "alert"}>{copied.message}</p>
+      {/if}
+      {#if openError?.target === target}
+        <p class="tone-bad" role="alert">{openError.message}</p>
+      {/if}
+    {/snippet}
+
+    {#snippet copyButton(target: CopyTarget, path: string, label: string)}
+      <button
+        type="button"
+        class="btn btn-ghost utility-button"
+        aria-label={label}
+        title={label}
+        disabled={!path}
+        onclick={() => void copy(target, path)}
+      >
+        <Icon name="copy" size={17} />
+      </button>
+    {/snippet}
+
+    <SettingsSection id="settings-files" title="配置与文件">
+      <SettingsRow icon="refresh" title="配置自动重载">
+        {#snippet description()}
+          {#if watch}
+            <p>{watchLabel[watch.state] ?? watch.state}{watch.lastReloadAt ? " · 上次重载 " + formatTimestamp(watch.lastReloadAt) : ""}</p>
+            {#if watch.lastError}
+              <p class="tone-bad">{watch.lastError.file}:{watch.lastError.line} {watch.lastError.message}</p>
             {/if}
-          </div>
-        </div>
-        <div class="setting-control">
-          <button type="button" class="btn btn-sm btn-secondary" onclick={() => void reload()} disabled={app.busy}>
+          {:else}
+            正在读取重载状态…
+          {/if}
+          {#if reloadError}<p class="tone-bad" role="alert">{reloadError}</p>{/if}
+        {/snippet}
+        {#snippet actions()}
+          <button type="button" class="btn btn-secondary" onclick={() => void reload()} aria-disabled={app.busy}>
             {app.busy ? "重载中…" : "重新加载"}
           </button>
-        </div>
-      </div>
-    </section>
+        {/snippet}
+      </SettingsRow>
+      <SettingsRow icon="file" title="配置文件">
+        {#snippet description()}
+          <code class="path-text">{app.snapshot?.configPath ?? "—"}</code>
+          {@render pathFeedback("config_dir")}
+        {/snippet}
+        {#snippet actions()}
+          <button
+            type="button"
+            class="btn btn-ghost utility-button"
+            aria-label="打开配置目录"
+            title="打开配置目录"
+            onclick={() => void open("config_dir")}
+          >
+            <Icon name="folder" size={17} />
+          </button>
+          {@render copyButton("config_dir", app.snapshot?.configPath ?? "", "复制配置文件路径")}
+          <button type="button" class="btn btn-secondary" onclick={() => app.openConfig()}>
+            编辑配置
+          </button>
+        {/snippet}
+      </SettingsRow>
 
-    <section class="group" aria-label="文件">
-      <div class="group-head">
-        <h2 class="group-title">文件</h2>
-        <span class="group-note">配置、数据与日志目录</span>
-      </div>
+      <SettingsRow icon="folder" title="数据目录">
+        {#snippet description()}
+          <code class="path-text">{app.snapshot?.dataDir ?? "—"}</code>
+          {@render pathFeedback("data")}
+        {/snippet}
+        {#snippet actions()}
+          {@render copyButton("data", app.snapshot?.dataDir ?? "", "复制数据目录路径")}
+          <button type="button" class="btn btn-secondary" aria-label="打开数据目录" onclick={() => void open("data")}>
+            打开目录
+          </button>
+        {/snippet}
+      </SettingsRow>
 
-      <div class="setting-row">
-        <div class="setting-text">
-          <div class="setting-title">配置文件</div>
-          <div class="setting-desc"><code class="path-text">{app.snapshot?.configPath ?? "—"}</code></div>
-        </div>
-        <div class="setting-control">
-          <button type="button" class="btn btn-sm btn-primary" onclick={() => app.openConfig()}>编辑</button>
-          <button type="button" class="btn btn-sm btn-ghost" onclick={() => void open("config_dir")}>打开</button>
-          <button type="button" class="btn btn-sm btn-ghost" onclick={() => void copy(app.snapshot?.configPath ?? "", "配置路径")}>复制</button>
-        </div>
-      </div>
+      <SettingsRow icon="logs" title="脚本日志">
+        {#snippet description()}
+          <p>按脚本分别存放</p>
+          {@render pathFeedback("logs")}
+        {/snippet}
+        {#snippet actions()}
+          <button type="button" class="btn btn-secondary" aria-label="打开日志目录" onclick={() => void open("logs")}>
+            打开目录
+          </button>
+        {/snippet}
+      </SettingsRow>
+    </SettingsSection>
 
-      <div class="setting-row">
-        <div class="setting-text">
-          <div class="setting-title">数据目录</div>
-          <div class="setting-desc"><code class="path-text">{app.snapshot?.dataDir ?? "—"}</code></div>
-        </div>
-        <div class="setting-control">
-          <button type="button" class="btn btn-sm btn-ghost" onclick={() => void open("data")}>打开</button>
-          <button type="button" class="btn btn-sm btn-ghost" onclick={() => void copy(app.snapshot?.dataDir ?? "", "数据目录路径")}>复制</button>
-        </div>
-      </div>
-
-      <div class="setting-row">
-        <div class="setting-text">
-          <div class="setting-title">脚本日志根目录</div>
-          <div class="setting-desc">每个脚本一个子目录，保留天数由脚本配置决定。</div>
-        </div>
-        <div class="setting-control">
-          <button type="button" class="btn btn-sm btn-ghost" onclick={() => void open("logs")}>打开</button>
-        </div>
-      </div>
-    </section>
-
-    <section class="group" aria-label="维护">
-      <div class="group-head">
-        <h2 class="group-title">维护</h2>
-        <span class="group-note">版本、诊断与事件</span>
-      </div>
-
-      <div class="setting-row">
-        <div class="setting-text">
-          <div class="setting-title">版本</div>
-          <div class="setting-desc">{BRAND.name} {app.snapshot?.appVersion ?? "—"} · {BRAND.tagline}</div>
-        </div>
-      </div>
-
-      <div class="setting-row">
-        <div class="setting-text">
-          <div class="setting-title">导出诊断包</div>
-          <div class="setting-desc">
-            版本、配置与日志打包到数据目录的 diagnostics/。分享前请检查敏感信息。
-            {#if diagnostics}
-              · 已导出 {diagnostics.files} 个文件到 <code class="path-text">{diagnostics.path}</code>
-            {/if}
-            {#if diagnosticsError} · <span class="tone-bad">{diagnosticsError}</span>{/if}
-          </div>
-        </div>
-        <div class="setting-control">
+    <SettingsSection id="settings-maintenance" title="维护">
+      <SettingsRow icon="plug" title="诊断包">
+        {#snippet description()}
+          <p>包含版本、配置与日志，分享前请检查敏感信息。</p>
           {#if diagnostics}
-            <button type="button" class="btn btn-sm btn-ghost" onclick={() => void copy(diagnostics?.path ?? "", "导出路径")}>复制路径</button>
+            <p role="status">已导出 {diagnostics.files} 个文件到 <code class="path-text">{diagnostics.path}</code></p>
+            {@render pathFeedback("diagnostics")}
           {/if}
-          <button type="button" class="btn btn-sm btn-secondary" onclick={() => void exportDiagnostics()} disabled={diagnosticsBusy}>
+          {#if diagnosticsError}<p class="tone-bad" role="alert">{diagnosticsError}</p>{/if}
+        {/snippet}
+        {#snippet actions()}
+          {#if diagnostics}
+            {@render copyButton("diagnostics", diagnostics.path, "复制诊断包路径")}
+          {/if}
+          <button type="button" class="btn btn-secondary" onclick={() => void exportDiagnostics()} aria-disabled={diagnosticsBusy}>
             {diagnosticsBusy ? "导出中…" : "导出诊断包"}
           </button>
-        </div>
-      </div>
+        {/snippet}
+      </SettingsRow>
 
-      <div class="setting-row">
-        <div class="setting-text">
-          <div class="setting-title">应用事件</div>
-          <div class="setting-desc">JSONL，最近 200 行；可以只看状态迁移。</div>
-        </div>
-        <div class="setting-control">
-          <button type="button" class="btn btn-sm btn-secondary" onclick={openEvents}>查看事件</button>
-        </div>
-      </div>
-    </section>
+      <SettingsRow icon="activity" title="应用事件">
+        {#snippet description()}
+          <p>最近 200 条事件</p>
+        {/snippet}
+        {#snippet actions()}
+          <button type="button" class="btn btn-secondary" onclick={openEvents}>
+            查看事件
+          </button>
+        {/snippet}
+      </SettingsRow>
+    </SettingsSection>
+
+    <footer class="settings-footer">{BRAND.name} {app.snapshot?.appVersion ?? "—"}</footer>
   </div>
 </div>
+
+<style>
+  .settings-content {
+    max-inline-size: 56rem;
+    margin-inline: auto;
+  }
+
+  .settings-content :global(.page-head) {
+    margin-block-end: var(--s-5);
+  }
+
+  .settings-content .utility-button {
+    flex: none;
+    inline-size: 34px;
+    block-size: 34px;
+    padding: 0;
+  }
+
+  .settings-content .path-text {
+    font: inherit;
+  }
+
+  .theme-options {
+    container-type: inline-size;
+    display: grid;
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+    gap: clamp(12px, 2vw, 24px);
+    padding-block: 5px 0;
+  }
+
+  .theme-options label {
+    position: relative;
+    cursor: pointer;
+    display: grid;
+    text-align: center;
+    gap: 10px;
+    color: var(--ink-muted);
+    font-size: var(--fs-4);
+  }
+
+  .theme-options label:hover { color: var(--primary); }
+  .theme-options label:has(:checked) { color: var(--primary); font-weight: 600; }
+  .theme-options input { position: absolute; opacity: 0; width: 1px; height: 1px; }
+
+  .preview {
+    display: grid;
+    block-size: clamp(78px, 12cqi, 110px);
+    position: relative;
+    border-radius: var(--r-md);
+    transition: box-shadow var(--dur-base);
+  }
+
+  .theme-options input:checked + .preview {
+    box-shadow: 0 0 0 3px var(--surface), 0 0 0 5px var(--primary);
+  }
+
+  .theme-options input:focus-visible + .preview {
+    outline: 2px solid var(--ink);
+    outline-offset: 7px;
+  }
+
+  .sample {
+    position: absolute;
+    inset: 0;
+    overflow: hidden;
+    border-radius: inherit;
+    --window: #edf3ff;
+    --paper: #ffffff;
+    --line: #dbe4f6;
+    --title: #7288be;
+    --accent: #687df1;
+    background: linear-gradient(130deg, #cce8ff, #d5dcff 60%, #e6dbff);
+  }
+
+  .sample.dark {
+    --window: #212942;
+    --paper: #2e3752;
+    --line: #485473;
+    --title: #a3b2d3;
+    --accent: #a3b6ff;
+    background: linear-gradient(130deg, #151e38, #344578 62%, #5b599d);
+  }
+
+  .sample + .sample { clip-path: inset(0 0 0 50%); }
+
+  .mini-app {
+    position: absolute;
+    inset: 17% 13% -14%;
+    display: grid;
+    grid-template-columns: 27% 1fr;
+    background: var(--window);
+    box-shadow: 0 4px 16px #1d28602b;
+    border-radius: 9px;
+    padding: 7% 3% 4% 3%;
+    transition: translate var(--dur-base) var(--ease);
+  }
+
+  @media (prefers-reduced-motion: no-preference) {
+    .theme-options label:hover .mini-app { translate: 0 -3px; }
+  }
+
+  .mini-rail::before, .mini-content::before, .mini-content::after, .mini-content i {
+    content: "";
+    display: block;
+    border-radius: 5px;
+    background: var(--line);
+    height: 4px;
+  }
+
+  .mini-rail::before {
+    width: 75%;
+    margin-top: 6px;
+    background: var(--accent);
+    box-shadow: 0 11px var(--line), 0 22px var(--line);
+  }
+
+  .mini-content {
+    position: relative;
+    padding: 10% 12%;
+    background: var(--paper);
+    border-radius: 6px;
+  }
+
+  .mini-content::before { width: 36%; background: var(--title); margin-bottom: 12px; }
+  .mini-content::after {
+    position: absolute;
+    top: 8px;
+    right: 10%;
+    background: var(--accent);
+    width: 17%;
+    height: 7px;
+  }
+
+  .mini-content i { margin-top: 7px; }
+  .mini-content i:nth-child(2) { width: 72%; }
+
+  @media (forced-colors: active) {
+    .theme-options input:checked + .preview { outline: 2px solid Highlight; }
+  }
+
+  .settings-footer {
+    padding-block-start: var(--s-4);
+    color: var(--ink-muted);
+    font-size: var(--fs-4);
+    font-variant-numeric: tabular-nums;
+  }
+</style>

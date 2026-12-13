@@ -13,7 +13,9 @@ pub mod health;
 // A4：命令失败统一返回 `IpcError`（stage/message/code/taskId/currentRevision/line/col）。
 // 放在 `cfg(not(test))` 之外，单测才能直接覆盖序列化形状。
 pub mod ipc_error;
+pub mod job;
 pub mod logging;
+pub mod night;
 // 2026-11-15：一次性身份迁移（CampusSentry → Rook）。必须在日志/配置之前跑。
 pub mod migrate_identity;
 // 2026-11-04：无头插件注册（`--import-plugin`），不依赖 Tauri；
@@ -160,13 +162,22 @@ pub fn run() {
             commands::task::start_task,
             commands::task::stop_task,
             commands::task::restart_task,
+            commands::task::run_task,
+            commands::task::run_task_now,
+            commands::task::retry_run,
+            commands::task::cancel_run,
             commands::log::read_task_log,
             commands::log::list_task_logs,
             commands::config::read_config_text,
             commands::config::save_config_text,
+            commands::config::save_night_settings,
+            commands::config::save_workflow,
+            commands::config::save_workflow_canvas,
             commands::config::restore_config_backup,
             commands::task::get_task_draft,
+            commands::task::pick_script_file,
             commands::task::get_task_defaults,
+            commands::task::get_job_defaults,
             commands::task::save_task_draft,
             commands::task::delete_task,
             commands::task::reorder_tasks,

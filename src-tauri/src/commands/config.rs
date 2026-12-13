@@ -1,6 +1,4 @@
-//! 配置命令（文本读写、备份恢复、重载）。
-//!
-//! 命令体保持与拆分前逐字一致：只搬位置，不改行为/文案/stage。
+//! 配置命令（文本读写、夜间时段、脚本编排与备份恢复）。
 
 use super::prelude::*;
 
@@ -69,41 +67,110 @@ pub(crate) async fn save_config_text(
     expected_revision: String,
 ) -> Result<SaveConfigTextResult, IpcError> {
     let engine = Arc::clone(state.inner());
-    let (path, data_dir) = lock(&engine).config_write_target("保存配置文本", None)?;
+    write_config(
+        app,
+        engine,
+        "保存配置文本",
+        "text",
+        move |path, data_dir| config::save_config_text(path, &text, &expected_revision, data_dir),
+    )
+    .await
+}
 
-    let worker_app = app.clone();
+#[tauri::command]
+pub(crate) async fn save_night_settings(
+    app: AppHandle,
+    state: State<'_, Arc<Mutex<Engine>>>,
+    settings: config::NightSettings,
+    expected_revision: String,
+) -> Result<SaveConfigTextResult, IpcError> {
+    let engine = Arc::clone(state.inner());
+    write_config(
+        app,
+        engine,
+        "保存夜间设置",
+        "night",
+        move |path, data_dir| {
+            config::save_night_settings(path, &settings, &expected_revision, data_dir)
+        },
+    )
+    .await
+}
+
+#[tauri::command]
+pub(crate) async fn save_workflow(
+    app: AppHandle,
+    state: State<'_, Arc<Mutex<Engine>>>,
+    task_id: String,
+    draft: config::WorkflowDraft,
+    expected_revision: String,
+) -> Result<SaveConfigTextResult, IpcError> {
+    let engine = Arc::clone(state.inner());
+    write_config(
+        app,
+        engine,
+        "保存脚本编排",
+        "workflow",
+        move |path, data_dir| {
+            config::save_workflow(path, &task_id, &draft, &expected_revision, data_dir)
+        },
+    )
+    .await
+}
+
+#[tauri::command]
+pub(crate) async fn save_workflow_canvas(
+    app: AppHandle,
+    state: State<'_, Arc<Mutex<Engine>>>,
+    canvas: config::WorkflowCanvasDraft,
+    updates: Vec<config::WorkflowCanvasUpdate>,
+    expected_revision: String,
+) -> Result<SaveConfigTextResult, IpcError> {
+    let engine = Arc::clone(state.inner());
+    write_config(
+        app,
+        engine,
+        "保存脚本编排",
+        "workflow",
+        move |path, data_dir| {
+            config::save_workflow_canvas(path, &canvas, &updates, &expected_revision, data_dir)
+        },
+    )
+    .await
+}
+
+async fn write_config(
+    app: AppHandle,
+    engine: Arc<Mutex<Engine>>,
+    action: &'static str,
+    source: &'static str,
+    save: impl FnOnce(&Path, Option<&Path>) -> Result<config::SaveOutcome, config::EditorError>
+    + Send
+    + 'static,
+) -> Result<SaveConfigTextResult, IpcError> {
+    let (path, data_dir) = lock(&engine).config_write_target(action, None)?;
     let joined = tauri::async_runtime::spawn_blocking(move || {
-        let outcome =
-            config::save_config_text(&path, &text, &expected_revision, data_dir.as_deref())
-                .map_err(IpcError::from)?;
-
-        if !outcome.changed {
-            // 内容未变：不重载、不广播，只把当前快照回给前端。
-            let snapshot = lock(&engine).snapshot.clone();
-            return Ok(SaveConfigTextResult {
-                revision: outcome.revision,
-                changed: false,
-                snapshot,
-            });
-        }
-
-        // 不信任内存草稿：以落盘内容为准重新加载，成功后才算"已保存"。
-        let snapshot = publish_config_change(
-            &worker_app,
-            &engine,
-            &outcome.revision,
-            outcome.issues.len(),
-            "text",
-        );
+        let outcome = save(&path, data_dir.as_deref()).map_err(IpcError::from)?;
+        let snapshot = if outcome.changed {
+            publish_config_change(
+                &app,
+                &engine,
+                &outcome.revision,
+                outcome.issues.len(),
+                source,
+            )
+        } else {
+            lock(&engine).snapshot.clone()
+        };
         Ok(SaveConfigTextResult {
             revision: outcome.revision,
-            changed: true,
+            changed: outcome.changed,
             snapshot,
         })
     })
     .await;
 
-    joined.map_err(|error| IpcError::new("join", format!("保存配置线程异常结束：{error}")))?
+    joined.map_err(|error| IpcError::new("join", format!("{action}线程异常结束：{error}")))?
 }
 
 /// 用 `<配置文件>.bak` 覆盖当前配置（C2：一键回滚到上一版）。

@@ -1,16 +1,6 @@
-// 日志页控制器：任务/文件选择、读取、搜索过滤、跟随与轮询判定。
-//
-// 定时器与滚动副作用留在 LogsPage（它们需要组件生命周期）；这里只保留
-// 可复用的读取/选择逻辑，避免页面文件里掺业务分支。
-
 import { listTaskLogs, readTaskLog, type LogFileView, type TaskLogView } from "$lib/api";
-import {
-  filterLogLines,
-  isStaleResponse,
-  nextRequestSeq,
-  shouldClearLoading,
-} from "$lib/utils/log-poll";
-import { countMatches, errorMessage } from "$lib/utils/task-utils";
+import { isStaleResponse, nextRequestSeq, shouldClearLoading, shouldPoll } from "$lib/utils/log-poll";
+import { errorMessage } from "$lib/utils/task-utils";
 
 export const CURRENT_LOG = "current.log";
 
@@ -18,116 +8,119 @@ export class LogViewState {
   taskId = $state<string | null>(null);
   fileId = $state<string | null>(null);
   tailLines = $state(200);
-  autoRefresh = $state(true);
   follow = $state(true);
   search = $state("");
-  files = $state<LogFileView[]>([]);
+  files = $state.raw<LogFileView[]>([]);
   filesError = $state<string | null>(null);
-  view = $state<TaskLogView | null>(null);
+  view = $state.raw<TaskLogView | null>(null);
   loading = $state(false);
   error = $state<string | null>(null);
+  missing = $state(false);
 
-  private requestSeq = 0;
+  private readSeq = 0;
+  private listSeq = 0;
+  private polling = false;
 
-  /** 当前选择解析成实际文件名：null 表示后端缺省的 current.log。 */
-  get selectedFile(): string {
+  get selectedFile() {
     return this.fileId ?? CURRENT_LOG;
   }
 
-  /** 归档是静态文件，不参与自动轮询。 */
-  get isArchive(): boolean {
-    return this.selectedFile !== CURRENT_LOG;
+  get isArchive() {
+    return this.fileId !== null;
   }
 
-  get lines(): string[] {
-    return this.view?.lines ?? [];
+  get live() {
+    return shouldPoll(this.follow, this.taskId) && !this.isArchive;
   }
 
-  get filteredLines(): string[] {
-    return filterLogLines(this.lines, this.search);
+  /** 即使立即回到同一任务，也不接受上次打开时尚未返回的响应。 */
+  cancelPending() {
+    this.listSeq++;
+    this.cancelRead();
   }
 
-  get matchCount(): number {
-    return countMatches(this.lines, this.search);
+  selectTask(id: string | null) {
+    if (id === this.taskId) return;
+    this.listSeq++;
+    this.taskId = id;
+    this.files = [];
+    this.filesError = null;
+    this.search = "";
+    this.resetFile(null);
   }
 
-  get trimmedSearch(): string {
-    return this.search.trim();
+  selectFile(name: string) {
+    if (this.selectedFile !== name) this.resetFile(name === CURRENT_LOG ? null : name);
   }
 
-  /** 切换任务：重置文件选择并重新列出日志文件（失败不阻塞日志读取）。 */
-  async loadFiles(id: string | null): Promise<void> {
-    if (id === null) {
-      this.files = [];
-      this.filesError = null;
-      return;
-    }
+  private cancelRead() {
+    this.readSeq++;
+    this.loading = false;
+    this.polling = false;
+  }
+
+  private resetFile(id: string | null) {
+    this.cancelRead();
+    this.view = null;
+    this.error = null;
+    this.missing = false;
+    this.fileId = id;
+    this.follow = true;
+  }
+
+  async loadFiles() {
+    const id = this.taskId;
+    if (!id) return;
+    const seq = ++this.listSeq;
     try {
       const list = await listTaskLogs(id);
-      if (id !== this.taskId) {
-        return;
-      }
+      if (seq !== this.listSeq) return;
       this.files = list.files;
       this.filesError = null;
-      if (this.fileId !== null && !list.files.some((file) => file.id === this.fileId)) {
-        this.fileId = null;
+      if (this.fileId && !list.files.some((file) => file.id === this.fileId)) {
+        this.resetFile(null);
+        this.filesError = "归档已移除，已切回当前日志。";
       }
     } catch (failure) {
-      if (id !== this.taskId) {
-        return;
-      }
-      this.files = [];
-      this.filesError = errorMessage(failure);
+      if (seq === this.listSeq) this.filesError = errorMessage(failure);
     }
   }
 
-  /** 读取一次日志；silent = 自动刷新，不显示“读取中”。 */
-  async load(silent: boolean): Promise<void> {
+  /** 慢磁盘上的轮询不排队，也不抢占手动读取。暂停后不再替换用户正在看的内容。 */
+  async load(silent: boolean) {
     const id = this.taskId;
-    if (id === null) {
-      this.view = null;
-      return;
-    }
-    const limit = this.tailLines;
-    const file = this.fileId;
-    const seq = (this.requestSeq = nextRequestSeq(this.requestSeq));
-    if (!silent) {
-      this.loading = true;
-    }
+    if (!id || (silent && (!this.live || this.loading || this.polling))) return;
+    const tailLines = this.tailLines;
+    const fileId = this.fileId;
+    const seq = (this.readSeq = nextRequestSeq(this.readSeq));
+    this.polling = silent;
+    this.loading = !silent;
+    const obsolete = () =>
+      isStaleResponse(seq, this.readSeq) || tailLines !== this.tailLines || (silent && !this.live);
     try {
-      const next = await readTaskLog(id, { tailLines: limit, fileId: file });
-      if (isStaleResponse(seq, this.requestSeq)) {
-        return;
+      const next = await readTaskLog(id, { tailLines, fileId });
+      if (obsolete()) return;
+      // 很多常驻脚本只偶尔写入，内容相同时复用行数组，保留选择和搜索定位。
+      const previous = this.view?.lines;
+      if (previous && previous.length === next.lines.length && previous.every((line, i) => line === next.lines[i])) {
+        this.view = { ...next, lines: previous };
+      } else {
+        this.view = next;
       }
-      this.view = next;
+      this.missing = false;
       this.error = null;
     } catch (failure) {
-      if (isStaleResponse(seq, this.requestSeq)) {
-        return;
-      }
-      this.error = errorMessage(failure);
-      if (!silent) {
-        this.view = null;
-      }
+      if (obsolete()) return;
+      this.missing = !this.view && !fileId && typeof failure === "object" && failure !== null
+        && "stage" in failure && failure.stage === "log_missing";
+      this.error = this.missing ? null : errorMessage(failure);
     } finally {
-      if (shouldClearLoading(seq, this.requestSeq, silent)) {
-        this.loading = false;
-      }
+      if (shouldClearLoading(seq, this.readSeq, silent)) this.loading = false;
+      if (seq === this.readSeq) this.polling = false;
     }
   }
 
-  selectFile(next: string): void {
-    // 只在文件真的变化时重置跟随；任务首屏（null -> 首个文件）不算切换。
-    if (this.fileId !== null && this.fileId !== next) {
-      this.follow = true;
-    }
-    this.fileId = next === CURRENT_LOG ? null : next;
-  }
-
-  async refresh(): Promise<void> {
-    if (this.taskId === null) {
-      return;
-    }
-    await Promise.all([this.load(false), this.loadFiles(this.taskId)]);
+  async refresh() {
+    await Promise.all([this.load(false), this.loadFiles()]);
   }
 }

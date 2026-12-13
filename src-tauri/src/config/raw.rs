@@ -8,6 +8,8 @@ use std::collections::BTreeMap;
 
 use serde::{Deserialize, Deserializer};
 
+use super::model::WorkflowCanvasDraft;
+
 /// 接受整数或浮点（`multiplier = 2` 与 `2.0` 都合法）。
 fn de_opt_f64<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Option<f64>, D::Error> {
     #[derive(Deserialize)]
@@ -59,7 +61,36 @@ pub struct RawConfig {
     #[serde(default)]
     pub logs: RawLogs,
     #[serde(default)]
+    pub night: RawNight,
+    pub workflow_canvas: Option<WorkflowCanvasDraft>,
+    #[serde(default)]
     pub tasks: Vec<RawTask>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RawNight {
+    pub enabled: Option<bool>,
+    pub start: Option<toml::Spanned<String>>,
+    pub end: Option<toml::Spanned<String>>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RawTrigger {
+    #[serde(rename = "type")]
+    pub kind: Option<String>,
+    pub task: Option<String>,
+    pub event: Option<String>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RawJob {
+    pub precheck: Option<String>,
+    pub steps: Option<Vec<String>>,
+    pub verify: Option<String>,
+    pub phase_timeout_ms: Option<i64>,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -111,6 +142,12 @@ pub struct RawLogs {
 #[derive(Debug, Default, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct RawTask {
+    pub kind: Option<String>,
+    pub night_policy: Option<String>,
+    #[serde(default)]
+    pub trigger: RawTrigger,
+    pub requires_ready: Option<String>,
+    pub job: Option<RawJob>,
     pub id: Option<String>,
     pub name: Option<String>,
     pub enabled: Option<bool>,
@@ -134,8 +171,7 @@ pub struct RawTask {
     pub schedule: RawSchedule,
     #[serde(default)]
     pub health: RawHealth,
-    #[serde(default)]
-    pub restart: RawRestart,
+    pub restart: Option<RawRestart>,
     #[serde(default)]
     pub stop: RawStop,
     #[serde(default)]

@@ -24,15 +24,17 @@
 
 mod model;
 mod store;
+pub mod writer;
 
 #[cfg(test)]
 mod tests;
 
 pub use model::{
     AppSession, DesiredOverride, LastStatus, NeedsHumanState, PausedReason, PersistedState,
-    SCHEMA_VERSION, TaskState, Timestamp, UiState, WindowState,
+    RunCloseRecord, SCHEMA_VERSION, TaskState, Timestamp, UiState, WindowState,
 };
 pub use store::{
     LoadStatus, LoadedState, STATE_FILE_NAME, SaveOutcome, StateStore, StateStoreError, load,
     path_in, save,
 };
+pub use writer::StateWriter;

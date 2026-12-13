@@ -390,10 +390,16 @@ impl ExitWatcher {
     /// 时立即返回；停止进行中时只等待，不再重复发信号/强杀。停止不会额外产生
     /// 第二个 [`ExitEvent`]，只在事件里把 `stop_requested` 置为 `true`。
     pub fn request_stop(&self, timeout: Duration) -> Result<ExitStatus, StopError> {
+        self.request_stop_with_mode(timeout, self.options.method)
+    }
+
+    pub(crate) fn request_stop_with_mode(
+        &self,
+        timeout: Duration,
+        method: StopMode,
+    ) -> Result<ExitStatus, StopError> {
         let started = Instant::now();
-        let first = self
-            .state
-            .begin_stop(self.options.method, self.options.grace);
+        let first = self.state.begin_stop(method, self.options.grace);
 
         let root_exited = self.process_exited()?;
         // 已完全停止（根退出 + 树空）：直接返回，不再触碰进程树。
@@ -402,7 +408,7 @@ impl ExitWatcher {
         }
 
         if first {
-            self.perform_first_stop(root_exited, timeout, started)?;
+            self.perform_first_stop(method, root_exited, timeout, started)?;
         } else if root_exited && !self.job_empty() {
             // 重复调用且根已退出但树仍在：没有可附加的控制台，直接清树。
             self.state.record_forced();
@@ -415,11 +421,12 @@ impl ExitWatcher {
     /// 第一次停止：按方式执行信号/强杀；graceful 在宽限内收敛则直接返回。
     fn perform_first_stop(
         &self,
+        method: StopMode,
         root_exited: bool,
         timeout: Duration,
         started: Instant,
     ) -> Result<(), StopError> {
-        match self.options.method {
+        match method {
             StopMode::Terminate => self.terminate_job(),
             StopMode::Graceful if root_exited => {
                 // 根已退出但树非空：控制台随属主消失，信号无意义，直接兜底。

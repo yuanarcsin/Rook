@@ -11,10 +11,12 @@ import type {
   ConfigTextView,
   DiagnosticsResult,
   EventLogView,
+  NightSettings,
   NotificationPayload,
   PluginImportResult,
   PluginInspectView,
   PluginSyncResult,
+  RunView,
   SaveConfigTextResult,
   SaveScheduleResult,
   ScheduleDraft,
@@ -28,6 +30,9 @@ import type {
   TaskLogView,
   ToastStatus,
   UnlistenFn,
+  WorkflowCanvasDraft,
+  WorkflowCanvasUpdate,
+  WorkflowDraft,
 } from "$lib/api";
 
 /** 全部后端能力的最小接口；`api.ts` 只做转发，组件不直接碰 invoke。 */
@@ -43,17 +48,31 @@ export interface Backend {
   startTask(id: string): Promise<TaskCommandResult>;
   stopTask(id: string): Promise<TaskCommandResult>;
   restartTask(id: string): Promise<TaskCommandResult>;
+  /** `operationId` 让双击/IPC 重发共享同一次运行（审查 R02）。 */
+  runTask(id: string, operationId?: string): Promise<RunView>;
+  runTaskNow(runId: string): Promise<RunView>;
+  retryRun(runId: string): Promise<RunView>;
+  cancelRun(runId: string): Promise<RunView>;
 
   readTaskLog(taskId: string, query?: TaskLogQuery): Promise<TaskLogView>;
   listTaskLogs(taskId: string): Promise<TaskLogFilesView>;
 
   readConfigText(): Promise<ConfigTextView>;
   saveConfigText(text: string, expectedRevision: string): Promise<SaveConfigTextResult>;
+  saveNightSettings(settings: NightSettings, expectedRevision: string): Promise<SaveConfigTextResult>;
+  saveWorkflow(taskId: string, draft: WorkflowDraft, expectedRevision: string): Promise<SaveConfigTextResult>;
+  saveWorkflowCanvas(
+    canvas: WorkflowCanvasDraft,
+    updates: WorkflowCanvasUpdate[],
+    expectedRevision: string,
+  ): Promise<SaveConfigTextResult>;
   restoreConfigBackup(): Promise<SaveConfigTextResult>;
 
+  pickScriptFile(): Promise<string | null>;
   getTaskDefaults(): Promise<TaskDraft>;
+  getJobDefaults(): Promise<TaskDraft>;
   getTaskDraft(taskId: string): Promise<TaskDraft>;
-  saveTaskDraft(draft: TaskDraft, expectedRevision: string): Promise<TaskDraftResult>;
+  saveTaskDraft(draft: TaskDraft, expectedRevision: string, scriptPath?: string): Promise<TaskDraftResult>;
   deleteTask(taskId: string, expectedRevision: string): Promise<TaskDraftResult>;
   reorderTasks(ids: string[], expectedRevision: string): Promise<TaskDraftResult>;
 

@@ -6,7 +6,7 @@
 //! 菜单与 tooltip。
 //!
 //! 图标：以 `app.default_window_icon()` 为底图，右下角叠加聚合角标（红 > 琥珀 >
-//! 绿 > 灰），绘制逻辑在不依赖 Tauri 的 [`crate::tray_icon`] 里；底图缺失或尺寸异常
+//! 蓝 > 灰），绘制逻辑在不依赖 Tauri 的 [`crate::tray_icon`] 里；底图缺失或尺寸异常
 //! 时保留原图标，只记日志，绝不 panic。
 //!
 //! # 线程与锁
@@ -17,6 +17,8 @@
 //!   `tauri::async_runtime`，事件回调立即返回。
 //! - 只有“打开面板”与托盘图标左键点击会调用 [`crate::ui::spawn_show`]；任务动作
 //!   绝不 show/focus 窗口，也不置顶。
+
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use tauri::{
     AppHandle, Wry,
@@ -34,6 +36,9 @@ use crate::tray_summary::{
 };
 
 const TRAY_ID: &str = "main";
+// 命令回包、调度与进程退出来自不同线程。只为最新一次快照构建菜单，
+// 避免批量操作时排队的旧菜单把已退出的脚本又显示成运行中。
+static LATEST_SEQUENCE: AtomicU64 = AtomicU64::new(0);
 
 /// 创建托盘：初始菜单直接来自当前快照（不经过事件）。
 pub fn create(app: &AppHandle) -> tauri::Result<()> {
@@ -67,15 +72,22 @@ pub fn create(app: &AppHandle) -> tauri::Result<()> {
     };
 
     builder.build(app)?;
+    LATEST_SEQUENCE.fetch_max(snapshot.sequence, Ordering::Relaxed);
     Ok(())
 }
 
 /// 快照变化后重建菜单与 tooltip；可从任意线程调用。
 pub fn refresh(app: &AppHandle, snapshot: &Snapshot) {
+    if LATEST_SEQUENCE.fetch_max(snapshot.sequence, Ordering::Relaxed) >= snapshot.sequence {
+        return;
+    }
     let app = app.clone();
     let snapshot = snapshot.clone();
     // 主线程已被占用或应用正在退出时忽略：下一次快照变化会再试。
     if let Err(error) = app.clone().run_on_main_thread(move || {
+        if snapshot.sequence < LATEST_SEQUENCE.load(Ordering::Relaxed) {
+            return;
+        }
         if let Err(error) = apply(&app, &snapshot) {
             tracing::warn!("重建托盘菜单失败：{error}");
         }

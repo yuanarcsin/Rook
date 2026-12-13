@@ -39,7 +39,7 @@ pub const AUTOSTART_VALUE: &str = "Rook";
 pub const ENV_PREFIX: &str = "CAMPUS_SENTRY";
 
 /// HTTP 健康探测的 User-Agent；保持 ASCII，避免影响服务端日志。
-pub const USER_AGENT: &str = "Rook-health/0.1";
+pub const USER_AGENT: &str = concat!("Rook-health/", env!("CARGO_PKG_VERSION"));
 
 /// 旧磁盘名（仅用于一次性迁移与兼容读取）。
 pub const LEGACY_NAME: &str = "CampusSentry";

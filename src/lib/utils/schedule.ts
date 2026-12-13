@@ -77,6 +77,11 @@ export function describeSchedule(windows: ScheduleWindowDraft[]): string {
 
 const timePattern = /^([01]\d|2[0-3]):[0-5]\d$/;
 
+export function validateNightWindow(start: string, end: string): string | null {
+  if (!timePattern.test(start) || !timePattern.test(end)) return "请输入 HH:MM 格式的开始和结束时间。";
+  return start === end ? "开始和结束时间不能相同。" : null;
+}
+
 /**
  * 校验草稿：开启时段时至少一个时段、每个时段有星期且起止时间合法。
  * 返回可读错误；合法返回 null。跨午夜（start > end）是合法的。

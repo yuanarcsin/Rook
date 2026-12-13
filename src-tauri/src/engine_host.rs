@@ -4,7 +4,7 @@
 //! 的调用，并把结果序列化回前端；所有可测逻辑都在 `engine`（core）里。
 
 use std::path::PathBuf;
-use std::sync::mpsc::{self, Receiver};
+use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Mutex, MutexGuard, Weak};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -15,12 +15,14 @@ use tauri::{AppHandle, Emitter, Manager};
 use crate::cli::CliArgs;
 use crate::config::{self, ConfigWatchState, EnvVars, LoadedConfig, SystemEnv, WatchSpec};
 use crate::engine::{
-    Action, CommandOutcome, CommandPlan, Engine, SCHEDULER_TICK, StartFailure, StartJob, StopJob,
+    Action, ActionJob, CommandOutcome, CommandPlan, Engine, StartFailure, StartJob, StopJob,
 };
 use crate::ipc_error::IpcError;
+use crate::job::execute::{ActionResult, run_action};
+use crate::job::state::RunRecord;
 use crate::logging::Logging;
 use crate::runtime::{PowerWiring, RuntimeEvent, RuntimeSnapshot, ensure_heartbeat_dir};
-use crate::snapshot::{RuntimeView, Snapshot};
+use crate::snapshot::{RunView, RuntimeView, Snapshot};
 use crate::state_store::Timestamp;
 
 /// 在 `setup` 中调用：加载配置、注册全局状态并启动运行时事件转发。
@@ -29,7 +31,7 @@ pub fn initialize(app: &AppHandle, args: CliArgs, logging: Logging) {
     let (events, receiver) = mpsc::channel();
     let (wake, wake_receiver) = mpsc::channel();
     // M3-6b：注册休眠/唤醒通知（无窗口回调）；失败只降级，不影响启动。
-    let power_wiring = PowerWiring::install();
+    let power_wiring = PowerWiring::install(wake.clone());
     let watch_state = Arc::new(ConfigWatchState::default());
     let engine = Arc::new(Mutex::new(Engine::new(
         args,
@@ -114,62 +116,57 @@ fn config_watch_tick(app: &AppHandle, engine: &Weak<Mutex<Engine>>, spec: &Watch
         return;
     };
 
-    // 1) 文件读取在 Engine 锁外。
-    let bytes = match std::fs::read(&spec.config_path) {
-        Ok(bytes) => bytes,
-        Err(error) => {
-            let error = config::LoadError::io(&spec.config_path, error);
-            let (snapshot, changed) = lock(&engine).record_watch_error(&error);
-            if changed {
-                broadcast(app, &snapshot);
+    loop {
+        let (generation, applied) = {
+            let guard = lock(&engine);
+            if !guard.watch_state.enabled() {
+                return;
             }
-            return;
-        }
-    };
-    let revision = config::revision_of(&bytes);
-
-    // 2) 自身保存抑制：UI 保存后已 reload，同内容事件直接跳过。
-    {
-        let guard = lock(&engine);
+            (
+                guard.gate.generation(),
+                guard.watch_state.applied_revision(),
+            )
+        };
+        // 文件读取与校验在锁外。同内容跳过解析，但也检查读取期间的配置代际。
+        let observed = std::fs::read(&spec.config_path)
+            .map_err(|error| config::LoadError::io(&spec.config_path, error))
+            .and_then(|bytes| {
+                let revision = config::revision_of(&bytes);
+                if config::watch::should_reload(applied.as_deref(), &revision) {
+                    load_watch_bytes(spec, &bytes).map(Some)
+                } else {
+                    Ok(None)
+                }
+            });
+        let mut guard = lock(&engine);
         if !guard.watch_state.enabled() {
             return;
         }
-        if !config::watch::should_reload(guard.watch_state.applied_revision().as_deref(), &revision)
-        {
-            tracing::debug!(
-                event = "config.watch_skipped",
-                revision = %revision,
-                "配置文件变化与已应用内容相同（自身保存），跳过重载"
-            );
-            return;
+        // 显式重载可能刚应用更新的配置。重新读盘，避免回退到旧字节或丢弃轮询事件。
+        if guard.gate.generation() != generation {
+            continue;
         }
-    }
-
-    // 3) 校验在 Engine 锁外；用同一份字节计算 revision，避免二次读取。
-    let loaded = load_watch_bytes(spec, &bytes);
-
-    // 4) 回锁应用：合法走完整 reconcile，非法只记录监听错误。
-    let mut guard = lock(&engine);
-    if !guard.watch_state.enabled() {
-        return;
-    }
-    if !config::watch::should_reload(guard.watch_state.applied_revision().as_deref(), &revision) {
-        return;
-    }
-    match loaded {
-        Ok(loaded) => {
-            let snapshot = guard.apply_watched_loaded(loaded);
-            drop(guard);
-            broadcast(app, &snapshot);
-            flush_notifications(app, &engine);
-        }
-        Err(error) => {
-            let (snapshot, changed) = guard.record_watch_error(&error);
-            drop(guard);
-            if changed {
+        match observed {
+            Ok(Some(loaded)) => {
+                let snapshot = guard.apply_watched_loaded(loaded);
+                drop(guard);
                 broadcast(app, &snapshot);
+                flush_notifications(app, &engine);
+            }
+            Ok(None) => tracing::debug!(
+                event = "config.watch_skipped",
+                revision = applied.as_deref(),
+                "配置文件变化与已应用内容相同（自身保存），跳过重载"
+            ),
+            Err(error) => {
+                let (snapshot, changed) = guard.record_watch_error(&error);
+                drop(guard);
+                if changed {
+                    broadcast(app, &snapshot);
+                }
             }
         }
+        return;
     }
 }
 
@@ -188,19 +185,24 @@ fn load_watch_bytes(spec: &WatchSpec, bytes: &[u8]) -> Result<LoadedConfig, conf
     )
 }
 
-/// M3-4b 调度线程：250ms tick + 事件/命令唤醒；实际探测/启停在锁外执行。
+/// 调度线程按监督节拍或夜间空闲期限等待，事件/命令可立即唤醒。
 fn spawn_scheduler(app: AppHandle, engine: Weak<Mutex<Engine>>, wake_receiver: Receiver<()>) {
+    let (action_tx, action_rx) = mpsc::channel();
     let spawned = thread::Builder::new()
         .name("cs-supervisor".to_owned())
         .spawn(move || {
             loop {
+                let timeout = match engine.upgrade() {
+                    Some(engine) => lock(&engine).scheduler_idle_timeout(Instant::now()),
+                    None => break,
+                };
                 // 超时即 tick；收到唤醒则立即执行一轮。
-                let _ = wake_receiver.recv_timeout(SCHEDULER_TICK);
+                let _ = wake_receiver.recv_timeout(timeout);
                 let Some(engine) = engine.upgrade() else {
                     // Engine 已释放（应用退出）：线程自行结束，不阻止进程退出。
                     break;
                 };
-                scheduler_pass(&app, &engine);
+                scheduler_pass(&app, &engine, &action_tx, &action_rx);
             }
         });
     if let Err(error) = spawned {
@@ -209,12 +211,32 @@ fn spawn_scheduler(app: AppHandle, engine: Weak<Mutex<Engine>>, wake_receiver: R
 }
 
 /// 执行一轮监督调度：健康探测/启动/停止都在 Engine 锁外（阻塞操作不持锁）。
-fn scheduler_pass(app: &AppHandle, engine: &Arc<Mutex<Engine>>) {
-    let work = {
+fn scheduler_pass(
+    app: &AppHandle,
+    engine: &Arc<Mutex<Engine>>,
+    action_tx: &Sender<ActionCompletion>,
+    action_rx: &Receiver<ActionCompletion>,
+) {
+    let (work, wake) = {
         let mut guard = lock(engine);
-        guard.scheduler_work(Instant::now())
+        let work = guard.scheduler_work(Instant::now(), action_rx.try_iter());
+        (work, guard.wake.clone())
     };
     let mut changed = work.changed;
+    for job in work.actions {
+        spawn_action_job(job, action_tx, &wake);
+    }
+
+    // `light` 服务上下文写回：Engine 锁已释放，慢盘只影响这一项。
+    for (task_id, runtime) in work.service_contexts {
+        match runtime.flush_service_context() {
+            Ok(()) => tracing::debug!(task = %task_id, "服务上下文已更新"),
+            Err(message) => {
+                // 失败保留 pending，下一轮重试；不提升为 changed，避免刷屏。
+                tracing::warn!(task = %task_id, %message, "服务上下文写回失败，稍后重试");
+            }
+        }
+    }
 
     for probe in work.probes {
         let mono_now = Instant::now();
@@ -244,18 +266,36 @@ fn scheduler_pass(app: &AppHandle, engine: &Arc<Mutex<Engine>>) {
         changed |= run_stop_job(engine, stop_job);
     }
 
-    let snapshot = {
-        let mut guard = lock(engine);
-        if changed {
+    if changed {
+        let snapshot = {
+            let mut guard = lock(engine);
             guard.refresh();
             guard.persist();
-        }
-        guard.snapshot.clone()
-    };
-    if changed {
+            guard.snapshot.clone()
+        };
         broadcast(app, &snapshot);
     }
     flush_notifications(app, engine);
+}
+
+type ActionCompletion = (Arc<ActionJob>, ActionResult, Timestamp);
+
+fn spawn_action_job(job: Arc<ActionJob>, results: &Sender<ActionCompletion>, wake: &Sender<()>) {
+    let worker_job = Arc::clone(&job);
+    let worker_results = results.clone();
+    let worker_wake = wake.clone();
+    let spawned = thread::Builder::new()
+        .name("rook-job-action".to_owned())
+        .spawn(move || {
+            let result = run_action(&worker_job.request, &worker_job.cancelled);
+            let _ = worker_results.send((worker_job, result, Timestamp::now()));
+            let _ = worker_wake.send(());
+        });
+    if let Err(error) = spawned {
+        let result = ActionResult::failed("worker", format!("创建动作执行线程失败：{error}"));
+        let _ = results.send((job, result, Timestamp::now()));
+        let _ = wake.send(());
+    }
 }
 
 /// 锁外启动一个自动启动/退避重启实例；回锁后按结果迁移状态机。
@@ -413,30 +453,15 @@ pub(crate) fn broadcast(app: &AppHandle, snapshot: &Snapshot) {
 /// - 总开关 `[notifications].enabled=false`、任务 `notify=false`、节流/去重仍由
 ///   现有 [`NotificationCenter`] 决定，本函数不绕过。
 pub(crate) fn flush_notifications(app: &AppHandle, engine: &Arc<Mutex<Engine>>) {
-    let (raised, enabled) = {
-        let mut guard = lock(engine);
-        let enabled = guard
-            .loaded
-            .as_ref()
-            .is_none_or(|loaded| loaded.config.notifications.enabled);
-        (guard.drain_notifications(), enabled)
-    };
+    let raised = lock(engine).drain_notifications();
     if raised.is_empty() {
         return;
     }
-    if !enabled {
-        tracing::debug!(
-            count = raised.len(),
-            "通知总开关已关闭，跳过 banner 与系统通知"
-        );
-        return;
-    }
-
     let toast_available = crate::toast::is_available();
     let window_focused = main_window_focused(app);
 
-    for notification in raised {
-        let send_toast = toast_available && !window_focused;
+    for (notification, toast_allowed) in raised {
+        let send_toast = toast_allowed && toast_available && !window_focused;
         tracing::info!(
             event = "notification.raise",
             kind = notification.kind,
@@ -579,6 +604,39 @@ pub(crate) async fn run_command(
     })?
 }
 
+pub(crate) async fn run_job_command(
+    app: AppHandle,
+    id: String,
+    operation: impl FnOnce(&mut Engine, &str) -> Result<RunRecord, IpcError> + Send + 'static,
+) -> Result<RunView, IpcError> {
+    let engine = engine_handle(&app);
+    tauri::async_runtime::spawn_blocking(move || {
+        let (view, snapshot) = {
+            let mut guard = lock(&engine);
+            let run = operation(&mut guard, &id)?;
+            guard.refresh();
+            let needs_human = guard
+                .state
+                .task(&run.task_id)
+                .is_some_and(|state| state.needs_human.active);
+            let view = guard
+                .snapshot
+                .tasks
+                .iter()
+                .find(|task| task.id == run.task_id)
+                .and_then(|task| task.run.as_ref())
+                .filter(|view| view.run_id == run.run_id && view.attempt == run.attempt)
+                .cloned()
+                .unwrap_or_else(|| RunView::capture(&run, needs_human));
+            (view, guard.snapshot.clone())
+        };
+        broadcast(&app, &snapshot);
+        Ok(view)
+    })
+    .await
+    .map_err(|error| IpcError::new("join", format!("运行操作线程异常结束：{error}")))?
+}
+
 /// 在工作线程里执行一次启停：取实例 → 调用运行时 → 刷新快照 → 广播。
 fn execute(
     engine: &Arc<Mutex<Engine>>,
@@ -588,15 +646,35 @@ fn execute(
 ) -> Result<TaskCommandResult, IpcError> {
     // 只在 Engine 锁内做检查/登记 in-flight，随后释放锁：阻塞的启停不会挡住
     // 快照读取/事件转发；命令执行期间 reload 会保留该任务的旧 runtime。
-    let CommandPlan {
+    let plan = {
+        let mut guard = lock(engine);
+        guard.begin_command(id, action)?
+    };
+    let Some(CommandPlan {
         runtime,
         previous,
         timeout,
         generation: command_generation,
         context,
-    } = {
-        let mut guard = lock(engine);
-        guard.begin_command(id, action)?
+    }) = plan
+    else {
+        let snapshot = {
+            let mut guard = lock(engine);
+            guard.refresh();
+            guard.snapshot.clone()
+        };
+        let runtime = snapshot
+            .tasks
+            .iter()
+            .find(|task| task.id == id)
+            .and_then(|task| task.runtime.clone());
+        broadcast(app, &snapshot);
+        return Ok(TaskCommandResult {
+            task_id: id.to_owned(),
+            action: action.as_str(),
+            runtime,
+            snapshot,
+        });
     };
 
     // 每次启动/重启都显式带上按当前配置算好的任务上下文

@@ -1,7 +1,8 @@
 <script lang="ts">
   // 导入脚本：拖入目录或填写清单路径 → 只读预览 → 导入/同步。
   // 不执行脚本、不显示清单里的密码；错误按阶段给出可行动说明。
-  import { onMount } from "svelte";
+  import { onMount, tick } from "svelte";
+  import { resolveResource } from "@tauri-apps/api/path";
   import { getCurrentWebview } from "@tauri-apps/api/webview";
   import {
     importPlugin,
@@ -11,15 +12,20 @@
     type PluginInspectView,
     type UnlistenFn,
   } from "$lib/api";
+  import { isMockMode } from "$lib/backend";
   import { app } from "$lib/state/app.svelte";
   import { describeSchedule } from "$lib/utils/schedule";
   import { errorMessage } from "$lib/utils/task-utils";
+  import Icon from "../ui/Icon.svelte";
   import Overlay from "../ui/Overlay.svelte";
 
   const MANIFEST_NAME = "rook.plugin.toml";
+  const MONITOR_MANIFEST = "plugins/night-resource-monitor/" + MANIFEST_NAME;
+  const hasBundledScripts = !isMockMode();
 
   let manifestPath = $state("");
   let preview = $state<PluginInspectView | null>(null);
+  let previewTitle = $state<HTMLElement>();
   let inspecting = $state(false);
   let importing = $state(false);
   let syncing = $state(false);
@@ -96,10 +102,10 @@
     error = errorMessage(failure);
   }
 
-  async function inspect() {
+  async function inspect(bundled = false) {
     if (inspecting) return;
     const target = manifestPath.trim();
-    if (target.length === 0) {
+    if (!bundled && target.length === 0) {
       error = "请先输入脚本目录或清单路径。";
       return;
     }
@@ -108,7 +114,12 @@
     notice = null;
     preview = null;
     try {
-      preview = await inspectPlugin(target);
+      const path = bundled ? await resolveResource(MONITOR_MANIFEST) : target;
+      if (bundled) manifestPath = path;
+      preview = await inspectPlugin(path);
+      await tick();
+      previewTitle?.focus({ preventScroll: true });
+      previewTitle?.scrollIntoView({ block: "start" });
     } catch (failure) {
       handleFailure(failure);
     } finally {
@@ -176,13 +187,25 @@
 {/snippet}
 
 <Overlay
-  title="导入脚本"
-  subtitle="读取 rook.plugin.toml（旧名 campussentry.plugin.toml 仍可）生成脚本；不会执行脚本，也不会显示清单里的密码。"
+  title="导入插件清单"
+  subtitle="预览 rook.plugin.toml，导入时不会执行脚本。"
   wide
   onclose={close}
   footer={footer}
 >
   <div class="stack">
+    {#if hasBundledScripts}
+      <div class="bundled-script">
+        <span class="bundled-icon"><Icon name="activity" size={20} /></span>
+        <div class="bundled-text">
+          <strong>夜间资源守护</strong>
+          <p>定时监测 CPU 和内存，可选择允许平稳关闭的应用。</p>
+        </div>
+        <button type="button" class="btn btn-sm btn-secondary" onclick={() => void inspect(true)} disabled={inspecting}>
+          预览内置脚本
+        </button>
+      </div>
+    {/if}
     <div class="drop-zone" class:active={dropActive}>
       {#if dragSupported}
         把脚本文件夹或清单文件拖到这里
@@ -216,7 +239,7 @@
       <div class="preview-panel">
         <div class="detail-section-head">
           <div>
-            <div class="preview-title">{preview.name || preview.pluginId}</div>
+            <h2 class="preview-title" tabindex="-1" bind:this={previewTitle}>{preview.name || preview.pluginId}</h2>
             <div class="detail-note">
               <code>{preview.pluginId}</code> · {preview.version || "—"}
               {#if preview.description} · {preview.description}{/if}
@@ -228,6 +251,17 @@
             <span class="tag tag-ok">可导入</span>
           {/if}
         </div>
+
+        {#if preview.existingTaskId === null}
+          <div class="callout-actions">
+            <button type="button" class="btn btn-primary" onclick={() => void importNow()} disabled={importing}>
+              {importing ? "导入中…" : "导入为脚本"}
+            </button>
+            <button type="button" class="btn btn-ghost" onclick={() => (preview = null)} disabled={importing}>
+              取消预览
+            </button>
+          </div>
+        {/if}
 
         <dl class="preview-grid">
           <div>
@@ -306,17 +340,45 @@
               </button>
             </div>
           </div>
-        {:else}
-          <div class="callout-actions">
-            <button type="button" class="btn btn-primary" onclick={() => void importNow()} disabled={importing}>
-              {importing ? "导入中…" : "导入为脚本"}
-            </button>
-            <button type="button" class="btn btn-ghost" onclick={() => (preview = null)}>
-              取消预览
-            </button>
-          </div>
         {/if}
       </div>
     {/if}
   </div>
 </Overlay>
+
+<style>
+  .preview-title {
+    scroll-margin-top: var(--s-3);
+  }
+
+  .bundled-script {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: var(--s-3);
+    padding: var(--s-3);
+    border-radius: var(--r-md);
+    background: var(--primary-soft);
+  }
+
+  .bundled-icon {
+    display: grid;
+    flex: none;
+    width: 34px;
+    height: 34px;
+    place-items: center;
+    border-radius: var(--r-sm);
+    background: var(--surface);
+    color: var(--primary);
+  }
+
+  .bundled-text {
+    flex: 1 1 18rem;
+    min-width: 0;
+  }
+
+  .bundled-text p {
+    color: var(--ink-muted);
+    font-size: var(--fs-4);
+  }
+</style>

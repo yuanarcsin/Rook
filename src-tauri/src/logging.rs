@@ -789,16 +789,20 @@ mod tests {
         ] {
             fs::write(dir.join(name), b"x").expect("写测试文件");
         }
-        let thirty_days = std::time::Duration::from_secs(30 * 24 * 60 * 60);
+        let today = date("2026-11-05");
+        // 清理时钟与文件时间都由夹具指定，避免真实日期变化使过期文件变成未来文件。
+        let modified = (today - Days::new(30))
+            .and_hms_opt(12, 0, 0)
+            .unwrap()
+            .and_utc();
         let file = fs::OpenOptions::new()
             .write(true)
             .open(dir.join("crash-manual.log"))
             .expect("打开崩溃日志");
-        file.set_modified(std::time::SystemTime::now() - thirty_days)
-            .expect("设置 mtime");
+        file.set_modified(modified.into()).expect("设置 mtime");
+        drop(file);
 
-        let removed =
-            cleanup_old_logs(dir, DEFAULT_RETENTION_DAYS, date("2026-11-05")).expect("清理");
+        let removed = cleanup_old_logs(dir, DEFAULT_RETENTION_DAYS, today).expect("清理");
         assert_eq!(removed, 2, "按文件名日期与 mtime 各删一个");
         assert!(!dir.join("crash-20261028-120000.log").exists());
         assert!(dir.join("crash-20261029-120000.log").exists());

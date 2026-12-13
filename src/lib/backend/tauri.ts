@@ -14,6 +14,7 @@ import type {
   PluginImportResult,
   PluginInspectView,
   PluginSyncResult,
+  RunView,
   SaveConfigTextResult,
   SaveScheduleResult,
   ScheduleDraft,
@@ -41,6 +42,10 @@ export const tauriBackend: Backend = {
   startTask: (id) => invoke<TaskCommandResult>("start_task", { id }),
   stopTask: (id) => invoke<TaskCommandResult>("stop_task", { id }),
   restartTask: (id) => invoke<TaskCommandResult>("restart_task", { id }),
+  runTask: (id, operationId) => invoke<RunView>("run_task", { id, operationId }),
+  runTaskNow: (runId) => invoke<RunView>("run_task_now", { runId }),
+  retryRun: (runId) => invoke<RunView>("retry_run", { runId }),
+  cancelRun: (runId) => invoke<RunView>("cancel_run", { runId }),
 
   readTaskLog: (taskId, query: TaskLogQuery = {}) =>
     invoke<TaskLogView>("read_task_log", {
@@ -54,12 +59,20 @@ export const tauriBackend: Backend = {
   readConfigText: () => invoke<ConfigTextView>("read_config_text"),
   saveConfigText: (text, expectedRevision) =>
     invoke<SaveConfigTextResult>("save_config_text", { text, expectedRevision }),
+  saveNightSettings: (settings, expectedRevision) =>
+    invoke<SaveConfigTextResult>("save_night_settings", { settings, expectedRevision }),
+  saveWorkflow: (taskId, draft, expectedRevision) =>
+    invoke<SaveConfigTextResult>("save_workflow", { taskId, draft, expectedRevision }),
+  saveWorkflowCanvas: (canvas, updates, expectedRevision) =>
+    invoke<SaveConfigTextResult>("save_workflow_canvas", { canvas, updates, expectedRevision }),
   restoreConfigBackup: () => invoke<SaveConfigTextResult>("restore_config_backup"),
 
+  pickScriptFile: () => invoke<string | null>("pick_script_file"),
   getTaskDefaults: () => invoke<TaskDraft>("get_task_defaults"),
+  getJobDefaults: () => invoke<TaskDraft>("get_job_defaults"),
   getTaskDraft: (taskId) => invoke<TaskDraft>("get_task_draft", { taskId }),
-  saveTaskDraft: (draft, expectedRevision) =>
-    invoke<TaskDraftResult>("save_task_draft", { draft, expectedRevision }),
+  saveTaskDraft: (draft, expectedRevision, scriptPath) =>
+    invoke<TaskDraftResult>("save_task_draft", { draft, expectedRevision, scriptPath }),
   deleteTask: (taskId, expectedRevision) =>
     invoke<TaskDraftResult>("delete_task", { taskId, expectedRevision }),
   reorderTasks: (ids, expectedRevision) =>

@@ -38,15 +38,11 @@ export function shouldAutoScroll(follow: boolean, hasView: boolean): boolean {
   return follow && hasView;
 }
 
-/**
- * 切换日志文件（C3 归档浏览）时是否需要重置跟随：
- * 只看文件标识是否变化，任务首屏（null → 首个文件）不算切换。
- */
-export function shouldResetFollow(
-  prevFileId: string | null,
-  nextFileId: string | null,
-): boolean {
-  return prevFileId !== null && prevFileId !== nextFileId;
+/** 未选择时从第一条或最后一条开始，重名或重复行也各自可达。 */
+export function nextMatch(index: number, count: number, step: 1 | -1) {
+  if (!count) return -1;
+  if (index < 0 || index >= count) return step === 1 ? 0 : count - 1;
+  return (index + count + step) % count;
 }
 
 /** 搜索过滤：空查询返回原数组，大小写不敏感。 */
@@ -56,4 +52,13 @@ export function filterLogLines(lines: string[], query: string): string[] {
     return lines;
   }
   return lines.filter((line) => line.toLowerCase().includes(needle));
+}
+
+/** 仅弱化已识别的行首时间戳，原样保留输出、缩进和未识别的格式。 */
+export function splitLogPrefix(line: string) {
+  const time = /^(?:\d{4}-\d{2}-\d{2}[T ])?\d{2}:\d{2}:\d{2}(?:[.,]\d+)?(?:Z|[+-]\d{2}:?\d{2})?\s+/.exec(line)?.[0] ?? "";
+  const message = line.slice(time.length);
+  const level = /^\[?(error|fatal|exception|warn(?:ing)?)(?:\]|\s|:|$)/i.exec(message)?.[1];
+  const tone = !level ? "" : level.toLowerCase().startsWith("warn") ? "warn" : "danger";
+  return { time, message, tone };
 }

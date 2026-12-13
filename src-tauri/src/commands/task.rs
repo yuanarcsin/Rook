@@ -1,8 +1,81 @@
-//! 任务命令（启停、结构化草稿、脚本面板）。
-//!
-//! 命令体保持与拆分前逐字一致：只搬位置，不改行为/文案/stage。
+//! 任务命令（启停、文件选择、结构化草稿、脚本面板）。
 
 use super::prelude::*;
+use windows::Win32::Foundation::{ERROR_CANCELLED, HWND};
+use windows::Win32::System::Com::{
+    CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED, CoCreateInstance, CoInitializeEx,
+    CoTaskMemFree, CoUninitialize,
+};
+use windows::Win32::UI::Shell::{
+    Common::COMDLG_FILTERSPEC, FOS_DONTADDTORECENT, FOS_FILEMUSTEXIST, FOS_FORCEFILESYSTEM,
+    FOS_NOCHANGEDIR, FileOpenDialog, IFileOpenDialog, SIGDN_FILESYSPATH,
+};
+use windows::core::{HRESULT, w};
+
+/// 系统对话框只返回用户选中的一个文件路径。取消等同于未选择。
+#[tauri::command]
+pub(crate) async fn pick_script_file(
+    window: tauri::WebviewWindow,
+) -> Result<Option<String>, IpcError> {
+    let owner = window
+        .hwnd()
+        .map_err(|error| IpcError::new("dialog", format!("无法获取主窗口：{error}")))?
+        .0 as isize;
+    // WebView2 的 IPC 回调不能嵌套模态消息循环。所有 COM 对象均在同一个 STA 中释放。
+    tauri::async_runtime::spawn_blocking(move || {
+        show_script_picker(HWND(owner as _))
+            .map_err(|error| IpcError::new("dialog", format!("无法选择脚本：{error}")))
+    })
+    .await
+    .map_err(|error| IpcError::new("join", format!("文件选择线程异常结束：{error}")))?
+}
+
+fn show_script_picker(owner: HWND) -> windows::core::Result<Option<String>> {
+    struct Apartment;
+    impl Drop for Apartment {
+        fn drop(&mut self) {
+            unsafe { CoUninitialize() };
+        }
+    }
+    // SAFETY: owner 是调用窗口的 HWND。静态 UTF-16 筛选器有效至对话框关闭；
+    // GetDisplayName 成功后由调用方释放其分配的字符串，包括 UTF-16 转换失败时。
+    unsafe {
+        CoInitializeEx(None, COINIT_APARTMENTTHREADED).ok()?;
+        let _apartment = Apartment;
+        let dialog: IFileOpenDialog =
+            CoCreateInstance(&FileOpenDialog, None, CLSCTX_INPROC_SERVER)?;
+        dialog.SetTitle(w!("选择脚本或程序"))?;
+        dialog.SetOptions(
+            dialog.GetOptions()?
+                | FOS_FORCEFILESYSTEM
+                | FOS_FILEMUSTEXIST
+                | FOS_NOCHANGEDIR
+                | FOS_DONTADDTORECENT,
+        )?;
+        dialog.SetFileTypes(&[
+            COMDLG_FILTERSPEC {
+                pszName: w!("脚本和程序"),
+                pszSpec: w!(
+                    "*.py;*.js;*.cjs;*.mjs;*.ps1;*.bat;*.cmd;*.exe;*.sh;*.jar;*.rb;*.pl;*.php;*.lua"
+                ),
+            },
+            COMDLG_FILTERSPEC {
+                pszName: w!("所有文件"),
+                pszSpec: w!("*.*"),
+            },
+        ])?;
+        if let Err(error) = dialog.Show(Some(owner)) {
+            if error.code() == HRESULT::from_win32(ERROR_CANCELLED.0) {
+                return Ok(None);
+            }
+            return Err(error);
+        }
+        let raw = dialog.GetResult()?.GetDisplayName(SIGDN_FILESYSPATH)?;
+        let path = raw.to_string();
+        CoTaskMemFree(Some(raw.0.cast()));
+        Ok(Some(path?))
+    }
+}
 
 /// 启动任务；阻塞部分在线程池执行，避免卡住 UI 线程。
 #[tauri::command]
@@ -25,6 +98,50 @@ pub(crate) async fn restart_task(
     run_command(app, id, Action::Restart).await
 }
 
+#[tauri::command]
+pub(crate) async fn run_task(
+    app: AppHandle,
+    id: String,
+    operation_id: Option<String>,
+) -> Result<crate::snapshot::RunView, IpcError> {
+    let operation = operation_id.filter(|value| {
+        if crate::engine::jobs::valid_operation_id(value) {
+            true
+        } else {
+            tracing::warn!(operation = %value, "忽略格式非法的操作 ID（退化为不做去重）");
+            false
+        }
+    });
+    crate::engine_host::run_job_command(app, id, move |engine, id| {
+        engine.run_task_manual_with_op(id, operation.as_deref())
+    })
+    .await
+}
+
+#[tauri::command]
+pub(crate) async fn run_task_now(
+    app: AppHandle,
+    run_id: String,
+) -> Result<crate::snapshot::RunView, IpcError> {
+    crate::engine_host::run_job_command(app, run_id, Engine::run_task_now).await
+}
+
+#[tauri::command]
+pub(crate) async fn retry_run(
+    app: AppHandle,
+    run_id: String,
+) -> Result<crate::snapshot::RunView, IpcError> {
+    crate::engine_host::run_job_command(app, run_id, Engine::retry_run).await
+}
+
+#[tauri::command]
+pub(crate) async fn cancel_run(
+    app: AppHandle,
+    run_id: String,
+) -> Result<crate::snapshot::RunView, IpcError> {
+    crate::engine_host::run_job_command(app, run_id, Engine::cancel_run).await
+}
+
 // ---------------------------------------------------------------- 结构化任务草稿（M4-4a）
 
 /// 保存/删除成功的结果：落盘后的 revision + 重新加载后的完整快照。
@@ -45,6 +162,11 @@ pub(crate) struct SaveTaskDraftResult {
 #[tauri::command]
 pub(crate) fn get_task_defaults() -> crate::config::TaskDraft {
     crate::config::TaskDraft::default()
+}
+
+#[tauri::command]
+pub(crate) fn get_job_defaults() -> crate::config::TaskDraft {
+    crate::config::TaskDraft::job_default()
 }
 
 /// 读取某个任务的结构化草稿（只读，无副作用）。
@@ -77,12 +199,22 @@ pub(crate) async fn save_task_draft(
     state: State<'_, Arc<Mutex<Engine>>>,
     draft: config::TaskDraft,
     expected_revision: String,
+    script_path: Option<PathBuf>,
 ) -> Result<SaveTaskDraftResult, IpcError> {
     let engine = Arc::clone(state.inner());
     let (path, data_dir) = lock(&engine).config_write_target("保存任务草稿", None)?;
 
     let worker_app = app.clone();
     let joined = tauri::async_runtime::spawn_blocking(move || {
+        // 文件模式下解释器是 command，脚本本身只是参数，配置校验不会检查它。
+        if let Some(script) = script_path
+            && (!script.is_absolute() || !script.is_file())
+        {
+            return Err(IpcError::new(
+                "validate",
+                "找不到脚本文件，请检查路径和访问权限。",
+            ));
+        }
         let outcome =
             config::save_task_draft(&path, &draft, &expected_revision, data_dir.as_deref())
                 .map_err(IpcError::from)?;

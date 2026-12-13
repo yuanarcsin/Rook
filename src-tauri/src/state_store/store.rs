@@ -46,6 +46,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use super::model::{PersistedState, SCHEMA_VERSION};
+use crate::job::state::{Phase, valid_run_identity};
 
 /// 数据目录下的状态文件名。
 pub const STATE_FILE_NAME: &str = "state.json";
@@ -166,10 +167,45 @@ impl StateStoreError {
     }
 }
 
+/// 读取状态文件时允许的最大字节数（审查 R14）。
+///
+/// 正常状态文件在几十 KB 量级；超过上限说明被外部写坏或恶意构造，
+/// 直接按“不可信”处理，避免一次性把大文件读进内存。
+pub const MAX_STATE_BYTES: u64 = 8 * 1024 * 1024;
+
 /// 读取状态文件。
 ///
-/// 从不 panic、从不写文件；缺失/损坏/未知版本都返回默认状态 + 报告。
+/// 从不 panic、从不写文件；缺失/损坏/未知版本/超过 [`MAX_STATE_BYTES`] 都返回
+/// 默认状态 + 报告。
 pub fn load(path: &Path) -> LoadedState {
+    match fs::metadata(path) {
+        Ok(metadata) if metadata.len() > MAX_STATE_BYTES => {
+            return LoadedState {
+                state: PersistedState::default(),
+                status: LoadStatus::Corrupted {
+                    message: format!(
+                        "state.json 体积 {} 字节，超过上限 {MAX_STATE_BYTES}",
+                        metadata.len()
+                    ),
+                },
+            };
+        }
+        Ok(_) => {}
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {
+            return LoadedState {
+                state: PersistedState::default(),
+                status: LoadStatus::Missing,
+            };
+        }
+        Err(error) => {
+            return LoadedState {
+                state: PersistedState::default(),
+                status: LoadStatus::Unreadable {
+                    message: error.to_string(),
+                },
+            };
+        }
+    }
     match fs::read(path) {
         Ok(bytes) => parse(&bytes),
         Err(error) if error.kind() == io::ErrorKind::NotFound => LoadedState {
@@ -214,6 +250,30 @@ fn parse(bytes: &[u8]) -> LoadedState {
         Ok(mut state) => {
             // schema 缺失时由 serde 默认补当前版本；这里显式兜底，保证对外一致。
             state.schema = SCHEMA_VERSION;
+            let active_count = state.runs.len();
+            let recent_count = state.recent_runs.len();
+            state.runs.retain(|key, run| {
+                key == &run.run_id
+                    && (run.phase != Phase::Queued || run.close.is_none())
+                    && valid_run_identity(
+                        &run.run_id,
+                        run.attempt,
+                        run.parent_run_id.as_deref(),
+                        &run.trigger,
+                    )
+            });
+            state.recent_runs.retain(|run| {
+                valid_run_identity(
+                    &run.run_id,
+                    run.attempt,
+                    run.parent_run_id.as_deref(),
+                    &run.trigger,
+                )
+            });
+            if active_count != state.runs.len() || recent_count != state.recent_runs.len() {
+                tracing::warn!("跳过身份或形态无效的任务运行记录");
+            }
+            state.recent_runs.truncate(50);
             LoadedState {
                 state,
                 status: LoadStatus::Loaded,

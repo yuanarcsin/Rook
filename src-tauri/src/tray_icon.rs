@@ -1,7 +1,7 @@
 //! 托盘图标聚合角标（纯逻辑，不依赖 Tauri）。
 //!
 //! 输入是基础图标的 RGBA 像素（行优先、自顶向下）与宽高，输出是一份**新**像素：
-//! 右下角多了一个实心圆点，颜色对应聚合级别（红 > 琥珀 > 绿 > 灰，见
+//! 右下角多了一个实心圆点，颜色对应聚合级别（红 > 琥珀 > 蓝 > 灰，见
 //! [`crate::tray_summary::AggregateLevel`]）。基础图标本身不被修改，角标以外的
 //! 像素逐字节保留。
 //!
@@ -16,7 +16,7 @@
 //!   外接框中心，超出圆形之外的角落像素保持原样。
 //! - 描边：直径 ≥ 4 时画 1px 描边环。描边颜色按角标区域的平均亮度选：浅色背景用
 //!   深色 `#111827`，深色/透明背景用白色 `#FFFFFF`，保证深浅背景下都能看出边界。
-//! - 填充：红 `#DC2626`、琥珀 `#D97706`、绿 `#16A34A`、灰 `#6B7280`，全部不透明。
+//! - 填充：红 `#DC2626`、琥珀 `#D97706`、蓝 `#4964DD`、灰 `#6B7280`，全部不透明。
 
 use crate::tray_summary::AggregateLevel;
 
@@ -33,8 +33,8 @@ const STROKE_WIDTH: f64 = 1.0;
 pub(crate) const RED: [u8; 4] = [0xDC, 0x26, 0x26, 0xFF];
 /// 琥珀：退避重试、启动失败、启动中/停止中。
 pub(crate) const AMBER: [u8; 4] = [0xD9, 0x77, 0x06, 0xFF];
-/// 绿：至少一个运行中且无异常。
-pub(crate) const GREEN: [u8; 4] = [0x16, 0xA3, 0x4A, 0xFF];
+/// 蓝：至少一个运行中且无异常。
+pub(crate) const RUNNING_BLUE: [u8; 4] = [0x49, 0x64, 0xDD, 0xFF];
 /// 灰：没有任务，或全部已停止/已禁用。
 pub(crate) const GRAY: [u8; 4] = [0x6B, 0x72, 0x80, 0xFF];
 /// 深色描边（浅色背景）。
@@ -47,7 +47,7 @@ pub(crate) fn level_color(level: AggregateLevel) -> [u8; 4] {
     match level {
         AggregateLevel::Red => RED,
         AggregateLevel::Amber => AMBER,
-        AggregateLevel::Green => GREEN,
+        AggregateLevel::Green => RUNNING_BLUE,
         AggregateLevel::Gray => GRAY,
     }
 }
@@ -167,7 +167,7 @@ mod tests {
         let cases = [
             (AggregateLevel::Red, RED),
             (AggregateLevel::Amber, AMBER),
-            (AggregateLevel::Green, GREEN),
+            (AggregateLevel::Green, RUNNING_BLUE),
             (AggregateLevel::Gray, GRAY),
         ];
         for (level, expected) in cases {
@@ -181,7 +181,7 @@ mod tests {
     /// 四种级别颜色互不相同，且与描边色不同（避免"画了但看不出来"）。
     #[test]
     fn colors_are_distinct() {
-        let fills = [RED, AMBER, GREEN, GRAY];
+        let fills = [RED, AMBER, RUNNING_BLUE, GRAY];
         for (index, left) in fills.iter().enumerate() {
             for right in &fills[index + 1..] {
                 assert_ne!(left, right);

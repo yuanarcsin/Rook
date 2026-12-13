@@ -3,10 +3,17 @@
 // 校验文案里的字段名沿用 docs/02 的 TOML 键名（如 restart.window_ms），
 // 与后端 `TaskDraftError` 的展示保持一致；校验失败直接抛 `Error(message)`。
 
-import type { TaskDraft, TaskDraftError, TaskDraftResult } from "$lib/api";
+import type { NightPolicy, TaskDraft, TaskDraftError, TaskDraftJob, TaskDraftResult, TaskKind, TriggerKind } from "$lib/api";
 import { errorMessage } from "$lib/utils/task-utils";
 
 export type DraftForm = {
+  kind: TaskKind;
+  nightPolicy: NightPolicy;
+  triggerKind: TriggerKind;
+  triggerTask: string;
+  triggerEvent: string;
+  requiresReady: string;
+  job: Omit<TaskDraftJob, "phaseTimeoutMs"> & { phaseTimeoutMs: string };
   id: string;
   name: string;
   enabled: boolean;
@@ -66,6 +73,13 @@ export type DraftForm = {
 /** 与后端 TaskDraft::default() 保持一致的新建默认值。 */
 export function blankForm(): DraftForm {
   return {
+    kind: "service",
+    nightPolicy: "keep",
+    triggerKind: "manual",
+    triggerTask: "",
+    triggerEvent: "",
+    requiresReady: "",
+    job: { precheck: "precheck", steps: ["main"], verify: "verify", phaseTimeoutMs: "60000" },
     id: "",
     name: "",
     enabled: true,
@@ -333,6 +347,17 @@ function optionalNumber(value: number | null): string {
 
 export function formOfDraft(draft: TaskDraft): DraftForm {
   return {
+    kind: draft.kind,
+    nightPolicy: draft.nightPolicy,
+    triggerKind: draft.triggerKind,
+    triggerTask: draft.triggerTask ?? "",
+    triggerEvent: draft.triggerEvent ?? "",
+    requiresReady: draft.requiresReady ?? "",
+    job: draft.job ? {
+      ...draft.job,
+      steps: [...draft.job.steps],
+      phaseTimeoutMs: String(draft.job.phaseTimeoutMs),
+    } : blankForm().job,
     id: draft.id,
     name: draft.name,
     enabled: draft.enabled,
@@ -390,11 +415,43 @@ export function formOfDraft(draft: TaskDraft): DraftForm {
   };
 }
 
+function parseJob(job: DraftForm["job"]): TaskDraftJob {
+  if (job.steps.length === 0) {
+    throw new Error("job.steps 至少需要一个执行步骤");
+  }
+  const actions = [
+    ["job.precheck", job.precheck],
+    ...job.steps.map((step, index) => [`job.steps[${index}]`, step]),
+    ["job.verify", job.verify],
+  ];
+  const seen = new Map<string, string>();
+  for (const [field, action] of actions) {
+    if (!/^[a-z0-9_]{1,64}$/.test(action) || action.trim() !== action) {
+      throw new Error(field + " 的动作 ID 须为 1–64 位小写字母、数字或下划线");
+    }
+    const previous = seen.get(action);
+    if (previous) throw new Error(field + " 的动作 ID " + action + " 与 " + previous + " 重复");
+    seen.set(action, field);
+  }
+  return {
+    precheck: job.precheck,
+    steps: [...job.steps],
+    verify: job.verify,
+    phaseTimeoutMs: parseRange(job.phaseTimeoutMs, "job.phase_timeout_ms", 1000, 86_400_000),
+  };
+}
+
 /** 表单 → 草稿；本地能判定的错误直接抛出可读消息。 */
 export function draftOfForm(form: DraftForm): TaskDraft {
   const id = form.id.trim();
   if (id.length === 0) {
     throw new Error("id 不能为空");
+  }
+  if (!/^[a-z0-9][a-z0-9_-]{0,63}$/.test(id)) {
+    throw new Error("标识应以小写字母或数字开头，只能使用小写字母、数字、- 和 _，最多 64 位。");
+  }
+  if (!form.name.trim() || Array.from(form.name.trim()).length > 64) {
+    throw new Error("请填写 1–64 个字符的脚本名称。");
   }
   if (form.workingDir.trim().length === 0) {
     throw new Error("工作目录不能为空");
@@ -402,14 +459,31 @@ export function draftOfForm(form: DraftForm): TaskDraft {
   if (form.command.trim().length === 0) {
     throw new Error("命令不能为空");
   }
+  const isJob = form.kind === "job";
+  if ((!isJob && form.nightPolicy === "defer") || (isJob && form.nightPolicy === "light")) {
+    throw new Error("night_policy 与任务类型冲突");
+  }
+  const afterSuccess = isJob && (form.triggerKind === "after_success" || form.triggerKind === "after_service_success");
+  const triggerTask = afterSuccess ? optionalText(form.triggerTask) : null;
+  const triggerEvent = isJob && form.triggerKind === "after_service_success" ? optionalText(form.triggerEvent) : null;
+  const requiresReady = optionalText(form.requiresReady);
+  if (afterSuccess && !triggerTask) throw new Error("trigger.task 必须选择一个上游任务");
+  if (triggerTask === id || requiresReady === id) throw new Error("任务不能引用自身");
   return {
+    kind: form.kind,
+    nightPolicy: form.nightPolicy,
+    triggerKind: isJob ? form.triggerKind : "manual",
+    triggerTask,
+    triggerEvent,
+    requiresReady,
+    job: isJob ? parseJob(form.job) : null,
     id,
     name: form.name,
     enabled: form.enabled,
     command: form.command,
     args: splitLines(form.args),
     workingDir: form.workingDir,
-    autoStart: form.autoStart,
+    autoStart: !isJob && form.autoStart,
     elevated: form.elevated,
     notify: form.notify,
     env: parseEnvText(form.env),

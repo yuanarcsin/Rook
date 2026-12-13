@@ -28,6 +28,8 @@ pub(crate) struct Document {
     pub autostart: AutostartConfig,
     pub notifications: NotificationsConfig,
     pub logs: LogsConfig,
+    pub night: NightConfig,
+    pub workflow_canvas: Option<WorkflowCanvasDraft>,
 }
 
 /// 源文本索引：把字段名映射回行/列。
@@ -171,7 +173,7 @@ impl<'a> Validator<'a> {
                 None,
                 "version",
                 "version",
-                "缺少 version（当前 schema 版本为 2）",
+                "缺少 version（当前 schema 版本为 3）",
             ));
         };
         if version != SCHEMA_VERSION {
@@ -180,7 +182,7 @@ impl<'a> Validator<'a> {
                 "version",
                 "version",
                 format!(
-                    "不支持的配置版本 {version}（当前仅支持 2，请升级 {}）",
+                    "不支持的配置版本 {version}（当前仅支持 3，请升级 {}）",
                     crate::brand::DISPLAY_NAME
                 ),
             ));
@@ -300,13 +302,64 @@ impl<'a> Validator<'a> {
             )? as u32,
         };
 
+        if let Some(canvas) = &raw.workflow_canvas {
+            for (id, position) in &canvas.nodes {
+                for (axis, coordinate) in [("x", position.x), ("y", position.y)] {
+                    if !(0..=MAX_WORKFLOW_COORDINATE).contains(&coordinate) {
+                        return Err(self.err(
+                            None,
+                            axis,
+                            &format!("workflow_canvas.nodes.{id}.{axis}"),
+                            format!("画布坐标须为 0–{MAX_WORKFLOW_COORDINATE} 的整数"),
+                        ));
+                    }
+                }
+            }
+        }
+
         Ok(Document {
             version: version as u32,
+            night: self.night(&raw.night)?,
+            workflow_canvas: raw.workflow_canvas.clone(),
             app,
             supervisor,
             autostart,
             notifications,
             logs,
+        })
+    }
+
+    fn night(&self, raw: &RawNight) -> Result<NightConfig, ConfigError> {
+        let defaults = NightConfig::default();
+        let error = |key: &str, value: Option<&toml::Spanned<String>>, message: &str| {
+            let (line, col) = value.map_or((1, 1), |value| self.src.line_col(value.span().start));
+            ConfigError {
+                file: self.file.to_path_buf(),
+                line,
+                col,
+                path: format!("night.{key}"),
+                message: message.to_owned(),
+            }
+        };
+        let time = |key, value: Option<&toml::Spanned<String>>, default| {
+            value.map_or(Ok(default), |value| {
+                parse_time(value.get_ref()).ok_or_else(|| error(key, Some(value), "时间须为 HH:MM"))
+            })
+        };
+        let start = time("start", raw.start.as_ref(), defaults.start)?;
+        let end = time("end", raw.end.as_ref(), defaults.end)?;
+        if start == end {
+            let (key, value) = if raw.end.is_some() {
+                ("end", raw.end.as_ref())
+            } else {
+                ("start", raw.start.as_ref())
+            };
+            return Err(error(key, value, "夜间起止时间不能相同"));
+        }
+        Ok(NightConfig {
+            enabled: raw.enabled.unwrap_or(defaults.enabled),
+            start,
+            end,
         })
     }
 
@@ -333,7 +386,7 @@ impl<'a> Validator<'a> {
                 None,
                 "theme",
                 "app.theme",
-                "app.theme 为预留字段：界面跟随系统浅色，修改不生效",
+                "app.theme 为预留字段，请在「设置」中选择外观",
             ));
         }
         if raw.notifications.crash_loop.is_some() {
@@ -695,8 +748,26 @@ impl<'a> Validator<'a> {
             &path("env_proxy"),
         )?;
 
-        let health = self.health(&raw.health, index, &id, data_dir, issues)?;
-        let restart = self.restart(&raw.restart, index)?;
+        let (kind, night_policy, trigger, requires_ready, job) =
+            self.job_fields(raw, index, &id, issues);
+        // 审查 R13：job 的 `ports` 不经过预检（每个动作是独立短进程，端口由脚本
+        // 自己负责），配置了只会让人误以为生效；这里显式告警。
+        if kind == TaskKind::Job && raw.ports.as_ref().is_some_and(|ports| !ports.is_empty()) {
+            issues.push(self.issue(
+                Severity::Warning,
+                block,
+                Some(&id),
+                "ports",
+                &path("ports"),
+                "job 任务的 ports 不生效：动作进程不做端口预检，请由脚本自行检查",
+            ));
+        }
+        let restart = match (kind, &raw.restart) {
+            (TaskKind::Service, Some(restart)) => self.restart(restart, index)?,
+            _ => RestartConfig::default(),
+        };
+        let supervised = kind == TaskKind::Service && restart.mode != RestartMode::Never;
+        let health = self.health(&raw.health, index, &id, data_dir, supervised, issues)?;
         let stop = self.stop(&raw.stop, index)?;
         let logs = self.task_logs(&raw.logs, index, &id, data_dir, issues)?;
         let power = self.power(&raw.power, index, resume_grace_ms)?;
@@ -722,6 +793,11 @@ impl<'a> Validator<'a> {
         let schedule = self.schedule(&raw.schedule, index, &id, issues, raw.auto_start);
 
         Ok(TaskConfig {
+            kind,
+            night_policy,
+            trigger,
+            requires_ready,
+            job,
             id,
             name,
             enabled: raw.enabled.unwrap_or(true),
@@ -748,12 +824,159 @@ impl<'a> Validator<'a> {
         })
     }
 
+    fn job_fields(
+        &self,
+        raw: &RawTask,
+        index: usize,
+        id: &str,
+        issues: &mut Vec<ConfigIssue>,
+    ) -> (
+        TaskKind,
+        NightPolicy,
+        TriggerConfig,
+        Option<String>,
+        Option<JobConfig>,
+    ) {
+        let mut error = |field: &str, message: &str| {
+            let key = field.rsplit('.').next().unwrap_or(field);
+            let key = key.split('[').next().unwrap_or(key);
+            issues.push(self.issue(
+                Severity::Error,
+                Some(index),
+                Some(id),
+                key,
+                &format!("tasks[{index}].{field}"),
+                message,
+            ));
+        };
+        let kind = match raw.kind.as_deref() {
+            None => TaskKind::Service,
+            Some(value) => TaskKind::parse(value).unwrap_or_else(|| {
+                error("kind", "kind 只接受 service 或 job");
+                TaskKind::Service
+            }),
+        };
+        let default_policy = match kind {
+            TaskKind::Service => NightPolicy::Keep,
+            TaskKind::Job => NightPolicy::Defer,
+        };
+        let night_policy = raw.night_policy.as_deref().map_or(default_policy, |value| {
+            NightPolicy::parse(value).unwrap_or_else(|| {
+                error("night_policy", "night_policy 只接受 keep、light 或 defer");
+                default_policy
+            })
+        });
+        match (kind, night_policy) {
+            (TaskKind::Service, NightPolicy::Defer) => error(
+                "night_policy",
+                "defer 只适用于可推迟开工的 job，一直值守的 service 不能延期",
+            ),
+            (TaskKind::Job, NightPolicy::Light) => error(
+                "night_policy",
+                "light 只适用于可在值守中切换模式的 service，job 在开工时固定模式",
+            ),
+            _ => {}
+        }
+
+        let trigger_kind = raw
+            .trigger
+            .kind
+            .as_deref()
+            .map_or(TriggerKind::Manual, |value| {
+                TriggerKind::parse(value).unwrap_or_else(|| {
+                    error(
+                        "trigger.type",
+                        "触发类型只接受 manual、window_enter、after_success 或 after_service_success",
+                    );
+                    TriggerKind::Manual
+                })
+            });
+        let trigger_task = raw.trigger.task.as_deref().map(str::trim);
+        match (trigger_kind, trigger_task) {
+            (TriggerKind::AfterSuccess | TriggerKind::AfterServiceSuccess, None | Some("")) => {
+                error("trigger.task", "成功触发必须指定非空的上游任务 ID");
+            }
+            (TriggerKind::Manual | TriggerKind::WindowEnter, Some(_)) => {
+                error("trigger.task", "仅成功触发可以指定上游任务 ID");
+            }
+            _ => {}
+        }
+        let trigger_event = raw.trigger.event.as_deref().map(str::trim);
+        if trigger_kind == TriggerKind::AfterServiceSuccess {
+            if !trigger_event.is_some_and(valid_workflow_event) {
+                error(
+                    "trigger.event",
+                    "请填写成功事件名（小写字母开头，最多 64 个小写字母、数字、- 或 _）",
+                );
+            }
+        } else if trigger_event.is_some() {
+            error("trigger.event", "仅服务成功触发可以指定事件名");
+        }
+        let requires_ready = raw.requires_ready.as_deref().map(str::trim);
+        if requires_ready == Some("") {
+            error("requires_ready", "requires_ready 必须是非空的任务 ID");
+        }
+
+        let job = match (kind, &raw.job) {
+            (TaskKind::Service, Some(_)) => {
+                error("job", "service 任务不能声明 [tasks.job]");
+                None
+            }
+            (TaskKind::Job, None) => {
+                error("job", "job 任务必须声明 [tasks.job]");
+                None
+            }
+            (TaskKind::Job, Some(job)) => Some(validate_job_actions(job, &mut error)),
+            (TaskKind::Service, None) => None,
+        };
+        if kind == TaskKind::Job {
+            let message = "job 任务由运行状态机启动，不能同时配置常驻启动/重启策略";
+            if raw.auto_start == Some(true) {
+                error("auto_start", message);
+            }
+            if raw.restart.is_some() {
+                error("restart", message);
+            }
+        }
+
+        (
+            kind,
+            night_policy,
+            TriggerConfig {
+                kind: trigger_kind,
+                task: trigger_task.map(str::to_owned),
+                event: trigger_event.map(str::to_owned),
+            },
+            requires_ready.map(str::to_owned),
+            job,
+        )
+    }
+
+    pub(super) fn relations(
+        &self,
+        tasks: &[TaskConfig],
+        issues: &mut Vec<ConfigIssue>,
+    ) -> super::RelationIndex {
+        super::RelationIndex::build(tasks, |index, field, message| {
+            let key = field.rsplit('.').next().unwrap_or(field);
+            issues.push(self.issue(
+                Severity::Error,
+                Some(index),
+                Some(&tasks[index].id),
+                key,
+                &format!("tasks[{index}].{field}"),
+                message,
+            ));
+        })
+    }
+
     fn health(
         &self,
         raw: &RawHealth,
         index: usize,
         id: &str,
         data_dir: &Path,
+        supervised: bool,
         issues: &mut Vec<ConfigIssue>,
     ) -> Result<HealthConfig, ConfigError> {
         let block = Some(index);
@@ -947,7 +1170,7 @@ impl<'a> Validator<'a> {
                     },
                 });
             }
-            HealthKind::Process => {
+            HealthKind::Process if supervised => {
                 issues.push(self.issue(
                     Severity::Warning,
                     block,
@@ -957,6 +1180,7 @@ impl<'a> Validator<'a> {
                     "health.type = process：只做进程级监督（粗粒度）",
                 ));
             }
+            HealthKind::Process => {}
         }
 
         if !needs_human_status.is_empty() && kind != HealthKind::Heartbeat {
@@ -1693,6 +1917,53 @@ impl<'a> Validator<'a> {
             .filter(|extension| !extension.is_empty())
             .map(str::to_ascii_lowercase)
             .collect()
+    }
+}
+
+fn validate_job_actions(raw: &RawJob, error: &mut impl FnMut(&str, &str)) -> JobConfig {
+    let precheck = raw.precheck.clone().unwrap_or_default();
+    let steps = raw.steps.clone().unwrap_or_default();
+    let verify = raw.verify.clone().unwrap_or_default();
+    if steps.is_empty() {
+        error("job.steps", "job 至少需要一个执行步骤");
+    }
+    let mut seen = BTreeMap::new();
+    let mut check = |field: String, action: &str| {
+        if !(1..=64).contains(&action.len())
+            || !action
+                .bytes()
+                .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'_')
+        {
+            error(&field, "动作 ID 须为 1–64 位小写字母、数字或下划线");
+        } else if let Some(previous) = seen.get(action) {
+            error(&field, &format!("动作 ID {action} 与 {previous} 重复"));
+        } else {
+            seen.insert(action.to_owned(), field);
+        }
+    };
+    check("job.precheck".to_owned(), &precheck);
+    for (index, step) in steps.iter().enumerate() {
+        check(format!("job.steps[{index}]"), step);
+    }
+    check("job.verify".to_owned(), &verify);
+
+    let timeout = raw
+        .phase_timeout_ms
+        .unwrap_or(super::model::DEFAULT_PHASE_TIMEOUT_MS as i64);
+    let phase_timeout_ms = if (1000..=86_400_000).contains(&timeout) {
+        timeout as u64
+    } else {
+        error(
+            "job.phase_timeout_ms",
+            "单阶段超时须在 1000–86400000 毫秒之间",
+        );
+        super::model::DEFAULT_PHASE_TIMEOUT_MS
+    };
+    JobConfig {
+        precheck,
+        steps,
+        verify,
+        phase_timeout_ms,
     }
 }
 

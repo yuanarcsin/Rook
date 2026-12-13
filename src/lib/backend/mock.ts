@@ -12,6 +12,8 @@ import type {
   ConfigTextView,
   DiagnosticsResult,
   EventLogView,
+  JobView,
+  NightSettings,
   NotificationPayload,
   PluginImportResult,
   PluginInspectView,
@@ -23,6 +25,9 @@ import type {
   ScheduleEditorView,
   ScheduleView,
   Snapshot,
+  RunView,
+  RunOutcome,
+  RunActionView,
   SupervisorView,
   TaskCommandResult,
   TaskDraft,
@@ -32,8 +37,12 @@ import type {
   TaskSnapshot,
   ToastStatus,
   UnlistenFn,
+  WorkflowCanvasDraft,
+  WorkflowCanvasUpdate,
 } from "$lib/api";
 import type { Backend } from "./index";
+import { validateNightWindow } from "$lib/utils/schedule";
+import { sameWorkflow, withWorkflow, workflowDraftOf, workflowError } from "$lib/utils/workflow";
 
 const MIN = 60_000;
 const HOUR = 60 * MIN;
@@ -44,6 +53,8 @@ const MANIFEST = "rook.plugin.toml";
 
 let revision = "9c41f0a2d7e8b3c6";
 const listeners = new Set<(snapshot: Snapshot) => void>();
+/** 手动操作 ID → 运行（审查 R02 的去重语义）。 */
+const mockOperationRuns = new Map<string, RunView>();
 const notificationListeners = new Set<(payload: NotificationPayload) => void>();
 const sleep = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms));
 
@@ -104,14 +115,25 @@ function baseSupervisor(patch: Partial<SupervisorView> = {}): SupervisorView {
   };
 }
 
+const jobActions = { run: false, runNow: false, retry: false, cancel: false };
+
 function baseTask(patch: Partial<TaskSnapshot> & { id: string }): TaskSnapshot {
   return {
     name: patch.id,
+    kind: "service",
+    nightPolicy: "keep",
+    trigger: { kind: "manual", task: null, event: null },
+    requiresReady: null,
+    waitingReady: false,
+    job: null,
+    run: null,
+    lastClose: null,
     enabled: true,
     command: "node",
     args: [],
     workingDir: "D:/scripts",
     autoStart: false,
+    restartMode: "on-failure",
     elevated: false,
     notify: true,
     healthType: "process",
@@ -125,7 +147,7 @@ function baseTask(patch: Partial<TaskSnapshot> & { id: string }): TaskSnapshot {
     runtime: runtime(),
     supervisor: baseSupervisor(),
     displayStatus: "stopped",
-    allowedActions: { start: true, stop: false, restart: true },
+    allowedActions: { ...jobActions, start: true, stop: false, restart: true },
     ...patch,
   };
 }
@@ -172,7 +194,7 @@ let tasks: TaskSnapshot[] = [
     }),
     supervisor: baseSupervisor({ lastStatus: "running", totalStarts: 12, totalRestarts: 1 }),
     displayStatus: "running",
-    allowedActions: { start: false, stop: true, restart: true },
+    allowedActions: { ...jobActions, start: false, stop: true, restart: true },
   }),
   baseTask({
     id: "zhs-gateway",
@@ -210,7 +232,7 @@ let tasks: TaskSnapshot[] = [
       },
     }),
     displayStatus: "needs_human",
-    allowedActions: { start: true, stop: false, restart: true },
+    allowedActions: { ...jobActions, start: true, stop: false, restart: true },
   }),
   baseTask({
     id: "campus-net",
@@ -239,7 +261,7 @@ let tasks: TaskSnapshot[] = [
     }),
     supervisor: baseSupervisor({ lastStatus: "running", totalStarts: 4, totalRestarts: 0 }),
     displayStatus: "running",
-    allowedActions: { start: false, stop: true, restart: true },
+    allowedActions: { ...jobActions, start: false, stop: true, restart: true },
   }),
   baseTask({
     id: "libseat-keeper",
@@ -264,9 +286,131 @@ let tasks: TaskSnapshot[] = [
       totalRestarts: 8,
     }),
     displayStatus: "paused",
-    allowedActions: { start: true, stop: false, restart: true },
+    allowedActions: { ...jobActions, start: true, stop: false, restart: true },
   }),
 ];
+
+const mockJob = {
+  precheck: "check_source",
+  steps: ["list_files", "write_index"],
+  verify: "verify_index",
+  phaseTimeoutMs: 60_000,
+};
+const reportJob = { ...mockJob, precheck: "read_index", steps: ["build_report"], verify: "compare_totals" };
+const nightEndsAt = atClock(new Date(NOW).getHours() < 7 ? 0 : 1, 7, 0);
+let mockRunSequence = 20;
+
+function queuedRun(runId: string, attempt: number, at: number): RunView {
+  return {
+    runId,
+    attempt,
+    parentRunId: null,
+    trigger: { kind: "manual", windowKey: null, task: null, event: null, receiptId: null, receiptAt: null },
+    phase: "queued",
+    mode: "normal",
+    currentAction: null,
+    stepsDone: [],
+    actionResults: [],
+    createdAt: at,
+    startedAt: null,
+    close: null,
+    needsHuman: false,
+    waitingReason: "queued",
+    resumeAt: null,
+    deadlineAt: at + 24 * HOUR,
+    statusMessage: null,
+  };
+}
+
+function closedRun(run: RunView, outcome: RunOutcome, at: number, action: string | null = run.currentAction): RunView & { close: NonNullable<RunView["close"]> } {
+  const failed = outcome === "failed";
+  const message = failed ? "验证 " + action + " 失败，清单 24 项，日报 23 项"
+    : outcome === "succeeded" ? "产物已核对" : null;
+  return {
+    ...run,
+    phase: "closed",
+    currentAction: null,
+    waitingReason: null,
+    resumeAt: null,
+    deadlineAt: null,
+    actionResults: action && run.phase !== "queued"
+      ? [...run.actionResults, { phase: run.phase, action, at, outcome, summary: message }]
+      : run.actionResults,
+    close: {
+      outcome,
+      reason: outcome === "cancelled" ? "cancelled(user)" : outcome,
+      message,
+      failedAction: failed ? action : null,
+      exitCode: outcome === "cancelled" ? null : 0,
+      closedAt: at,
+      code: failed ? "index_mismatch" : null,
+      failureStage: failed ? "business" : null,
+    },
+  };
+}
+
+function stagesOf(job: JobView): Pick<RunActionView, "phase" | "action">[] {
+  return [
+    { phase: "prechecking", action: job.precheck },
+    ...job.steps.map((action) => ({ phase: "executing" as const, action })),
+    { phase: "verifying", action: job.verify },
+  ];
+}
+
+function mockJobTask(id: string, name: string, job: JobView, outcome: "succeeded" | "failed"): TaskSnapshot {
+  const startedAt = NOW - HOUR;
+  const run = closedRun({
+    ...queuedRun("r" + ++mockRunSequence, 1, startedAt),
+    startedAt,
+    phase: "verifying",
+    currentAction: job.verify,
+    stepsDone: [...job.steps],
+    actionResults: stagesOf(job).slice(0, -1).map((stage, index) => ({
+      ...stage, at: startedAt + (index + 1) * 500, outcome: "succeeded", summary: null,
+    })),
+  }, outcome, startedAt + 2500);
+  return baseTask({
+    id,
+    name,
+    kind: "job",
+    nightPolicy: "defer",
+    job,
+    runtime: null,
+    run,
+    lastClose: run.close,
+    displayStatus: outcome === "failed" ? "failed" : "stopped",
+    allowedActions: { start: false, stop: false, restart: false, run: true, runNow: false, retry: outcome === "failed", cancel: false },
+  });
+}
+
+const inventory = {
+  ...mockJobTask("inventory", "采集清单", mockJob, "succeeded"),
+  requiresReady: "ykt-gateway",
+};
+const parentRunId = inventory.run?.runId ?? null;
+const derivedTrigger = { kind: "after_success" as const, task: inventory.id, event: null };
+const derivedRun = { parentRunId, trigger: { ...derivedTrigger, windowKey: null, receiptId: null, receiptAt: null } };
+const audit = mockJobTask("inventory-audit", "核对日报", reportJob, "failed");
+if (audit.run) audit.run = { ...audit.run, ...derivedRun };
+tasks.push(
+  inventory,
+  { ...audit, trigger: derivedTrigger },
+  baseTask({
+    id: "daily-report",
+    name: "生成日报",
+    kind: "job",
+    nightPolicy: "defer",
+    trigger: derivedTrigger,
+    job: reportJob,
+    runtime: null,
+    run: {
+      ...queuedRun("r" + ++mockRunSequence, 1, NOW - 15 * MIN), ...derivedRun,
+      waitingReason: "night_deferred", resumeAt: nightEndsAt,
+    },
+    displayStatus: "waiting",
+    allowedActions: { ...jobActions, start: false, stop: false, restart: false, runNow: true, cancel: true },
+  }),
+);
 
 const issues: ConfigIssue[] = [];
 
@@ -275,7 +419,8 @@ function cloneSnapshot(): Snapshot {
 }
 
 let snapshot: Snapshot = {
-  appVersion: "0.1.0",
+  sequence: 0,
+  appVersion: "0.2.0",
   configPath: CONFIG_PATH,
   configRevision: revision,
   dataDir: DATA_DIR,
@@ -284,6 +429,8 @@ let snapshot: Snapshot = {
   tasks,
   confirmExit: true,
   trayHintPending: false,
+  night: { enabled: true, mode: "night", start: "23:00", end: "07:00", nextSwitchAt: nightEndsAt, waitingJobs: 1 },
+  workflowCanvas: null,
   configWatch: {
     enabled: true,
     state: "watching",
@@ -346,23 +493,42 @@ function commandResult(task: TaskSnapshot, action: "start" | "stop" | "restart")
 
 function markBusy(taskId: string, status: "starting" | "stopping"): TaskSnapshot {
   const task = findTask(taskId);
+  if (task.kind === "job") {
+    throw { stage: "job_task", message: "一次性任务请使用「运行一次」" };
+  }
   const next: TaskSnapshot = {
     ...task,
     displayStatus: status,
+    waitingReady: false,
     runtime: { ...(task.runtime ?? runtime()), status },
-    allowedActions: { start: false, stop: false, restart: false },
+    allowedActions: { ...jobActions, start: false, stop: false, restart: false },
   };
   replaceTask(next);
   return next;
 }
 
+function mockDependencyReady(task: TaskSnapshot): boolean {
+  return task.requiresReady === null || snapshot.tasks.some((source) => source.id === task.requiresReady && source.displayStatus === "running");
+}
+
 async function startTask(id: string): Promise<TaskCommandResult> {
+  const current = findTask(id);
+  if (!mockDependencyReady(current)) {
+    const waiting: TaskSnapshot = {
+      ...current, waitingReady: true, displayStatus: "waiting",
+      allowedActions: { ...jobActions, start: false, restart: false, stop: true },
+    };
+    replaceTask(waiting);
+    emitSnapshot();
+    return commandResult(waiting, "start");
+  }
   markBusy(id, "starting");
   emitSnapshot();
   await sleep(520);
   const task = findTask(id);
   const next: TaskSnapshot = {
     ...task,
+    waitingReady: false,
     displayStatus: "running",
     runtime: {
       ...(task.runtime ?? runtime()),
@@ -383,10 +549,14 @@ async function startTask(id: string): Promise<TaskCommandResult> {
       needsHuman: { active: false, source: null, message: null, since: null },
       totalStarts: task.supervisor.totalStarts + 1,
     },
-    allowedActions: { start: false, stop: true, restart: true },
+    allowedActions: { ...jobActions, start: false, stop: true, restart: true },
   };
   replaceTask(next);
   emitSnapshot();
+  for (const waiting of snapshot.tasks.filter((entry) => entry.waitingReady && entry.requiresReady === id)) {
+    replaceTask({ ...waiting, waitingReady: false });
+    void startTask(waiting.id);
+  }
   return commandResult(next, "start");
 }
 
@@ -397,6 +567,7 @@ async function stopTask(id: string): Promise<TaskCommandResult> {
   const task = findTask(id);
   const next: TaskSnapshot = {
     ...task,
+    waitingReady: false,
     displayStatus: "stopped",
     runtime: {
       ...(task.runtime ?? runtime()),
@@ -412,7 +583,7 @@ async function stopTask(id: string): Promise<TaskCommandResult> {
       lastStatus: "stopped",
       needsHuman: { active: false, source: null, message: null, since: null },
     },
-    allowedActions: { start: true, stop: false, restart: true },
+    allowedActions: { ...jobActions, start: true, stop: false, restart: true },
   };
   replaceTask(next);
   emitSnapshot();
@@ -420,14 +591,90 @@ async function stopTask(id: string): Promise<TaskCommandResult> {
 }
 
 async function restartTask(id: string): Promise<TaskCommandResult> {
+  const task = findTask(id);
+  if (task.displayStatus === "running" && !mockDependencyReady(task)) {
+    throw { stage: "waiting_ready", message: "上游尚未就绪，当前实例继续运行" };
+  }
   await stopTask(id);
   return startTask(id);
 }
 
+function updateMockRun(task: TaskSnapshot, run: RunView, notify = true): void {
+  const active = run.close === null;
+  const failed = run.close?.outcome === "failed";
+  const canRun = task.enabled && task.valid && task.trigger.kind !== "after_service_success";
+  replaceTask({
+    ...task,
+    run,
+    lastClose: run.close ?? task.lastClose,
+    displayStatus: active ? (run.phase === "queued" ? "waiting" : "running") : failed ? "failed" : "stopped",
+    allowedActions: {
+      start: false, stop: false, restart: false, run: canRun && !active,
+      runNow: canRun && run.waitingReason === "night_deferred", retry: canRun && failed, cancel: active,
+    },
+  });
+  if (run.phase !== "queued" || task.run?.runId !== run.runId || task.run.attempt !== run.attempt) {
+    appendRunEvent(task.id, run);
+  }
+  snapshot.night.waitingJobs = snapshot.tasks.filter((task) => task.run?.phase === "queued").length;
+  if (notify) emitSnapshot();
+}
+
+async function progressMockRun(id: string, initial: RunView, job: NonNullable<TaskSnapshot["job"]>): Promise<void> {
+  let stepsDone: string[] = [];
+  for (const { phase, action } of stagesOf(job)) {
+    await sleep(450);
+    const task = snapshot.tasks.find((task) => task.id === id);
+    const run = task?.run;
+    if (!task || !run || run.runId !== initial.runId || run.attempt !== initial.attempt || run.close) return;
+    const at = Date.now();
+    const actionResults: RunActionView[] = run.currentAction
+      ? [...run.actionResults, { phase: run.phase, action: run.currentAction, at, outcome: "succeeded", summary: null }]
+      : run.actionResults;
+    updateMockRun(task, {
+      ...run, phase, currentAction: action, stepsDone, actionResults,
+      startedAt: run.startedAt ?? at, waitingReason: null, resumeAt: null, deadlineAt: null,
+    });
+    if (phase === "executing") stepsDone = [...stepsDone, action];
+  }
+  await sleep(450);
+  const task = snapshot.tasks.find((task) => task.id === id);
+  const run = task?.run;
+  if (!task || !run || run.runId !== initial.runId || run.attempt !== initial.attempt || run.close) return;
+  updateMockRun(task, closedRun(run, id === "inventory-audit" && run.attempt === 1 ? "failed" : "succeeded", Date.now()));
+}
+
+function beginMockRun(task: TaskSnapshot, previous?: RunView): RunView {
+  if (!task.job) throw { stage: "invalid_task", message: "任务没有一次性运行配置" };
+  const now = Date.now();
+  let run = previous
+    ? { ...queuedRun(previous.runId, previous.attempt + 1, now), parentRunId: previous.parentRunId, trigger: previous.trigger }
+    : queuedRun("r" + ++mockRunSequence, 1, now);
+  if (snapshot.night.mode === "night" && task.nightPolicy === "defer") {
+    run = { ...run, waitingReason: "night_deferred", resumeAt: snapshot.night.nextSwitchAt };
+  }
+  updateMockRun(task, run);
+  if (run.waitingReason !== "night_deferred") void progressMockRun(task.id, run, task.job);
+  return structuredClone(run);
+}
+
+function mockTaskByRun(runId: string) {
+  const task = snapshot.tasks.find((task) => task.run?.runId === runId);
+  if (!task?.run) throw { stage: "invalid_run", message: "找不到运行 " + runId };
+  return { task, run: task.run };
+}
+
 // ---------- 任务草稿 ----------
 
-function defaultDraft(): TaskDraft {
+function defaultDraft(kind: TaskDraft["kind"] = "service"): TaskDraft {
   return {
+    kind,
+    nightPolicy: kind === "job" ? "defer" : "keep",
+    triggerKind: "manual",
+    triggerTask: null,
+    triggerEvent: null,
+    requiresReady: null,
+    job: kind === "job" ? { precheck: "precheck", steps: ["main"], verify: "verify", phaseTimeoutMs: 60_000 } : null,
     id: "",
     name: "",
     enabled: true,
@@ -473,9 +720,18 @@ function defaultDraft(): TaskDraft {
 }
 
 function draftOf(task: TaskSnapshot): TaskDraft {
+  const saved = taskDrafts.get(task.id);
+  if (saved) return structuredClone(saved);
   const base = defaultDraft();
   return {
     ...base,
+    kind: task.kind,
+    nightPolicy: task.nightPolicy,
+    triggerKind: task.trigger.kind,
+    triggerTask: task.trigger.task,
+    triggerEvent: task.trigger.event,
+    requiresReady: task.requiresReady,
+    job: structuredClone(task.job),
     id: task.id,
     name: task.name,
     enabled: task.enabled,
@@ -483,6 +739,7 @@ function draftOf(task: TaskSnapshot): TaskDraft {
     args: [...task.args],
     workingDir: task.workingDir,
     autoStart: task.autoStart,
+    restart: { ...base.restart, mode: task.restartMode },
     elevated: task.elevated,
     notify: task.notify,
     ports: [...task.ports],
@@ -498,45 +755,49 @@ function draftOf(task: TaskSnapshot): TaskDraft {
   };
 }
 
+const taskDrafts = new Map<string, TaskDraft>();
+
 function writeDraftToConfig(draft: TaskDraft): TaskDraftResult {
   const existing = snapshot.tasks.find((task) => task.id === draft.id);
-  if (existing) {
-    const next: TaskSnapshot = {
-      ...existing,
-      name: draft.name || draft.id,
-      enabled: draft.enabled,
-      command: draft.command,
-      args: [...draft.args],
-      workingDir: draft.workingDir,
-      autoStart: draft.autoStart,
-      elevated: draft.elevated,
-      notify: draft.notify,
-      ports: [...draft.ports],
-      panelUrl: draft.panelUrl,
-      healthType: draft.health.kind as TaskSnapshot["healthType"],
-      stop: { ...draft.stop, method: draft.stop.method as TaskSnapshot["stop"]["method"] },
-      supervisor: { ...existing.supervisor, restartPending: existing.displayStatus === "running" },
+  const sameKind = existing?.kind === draft.kind;
+  const previous = sameKind ? existing : baseTask({ id: draft.id, schedule: existing?.schedule ?? emptySchedule(), plugin: existing?.plugin ?? null });
+  const isJob = draft.kind === "job";
+  const next: TaskSnapshot = {
+    ...previous,
+    name: draft.name || draft.id,
+    kind: draft.kind,
+    nightPolicy: draft.nightPolicy,
+    trigger: { kind: draft.triggerKind, task: draft.triggerTask, event: draft.triggerEvent },
+    requiresReady: draft.requiresReady,
+    job: structuredClone(draft.job),
+    enabled: draft.enabled,
+    command: draft.command,
+    args: [...draft.args],
+    workingDir: draft.workingDir,
+    autoStart: draft.autoStart,
+    restartMode: draft.restart.mode,
+    elevated: draft.elevated,
+    notify: draft.notify,
+    ports: [...draft.ports],
+    panelUrl: draft.panelUrl,
+    healthType: draft.health.kind as TaskSnapshot["healthType"],
+    stop: { ...draft.stop, method: draft.stop.method as TaskSnapshot["stop"]["method"] },
+    supervisor: { ...previous.supervisor, restartPending: !isJob && previous.displayStatus === "running" },
+  };
+  if (isJob) {
+    next.runtime = null;
+    const active = !!next.run && next.run.close === null;
+    next.allowedActions = {
+      ...jobActions, start: false, stop: false, restart: false,
+      run: draft.enabled && !active, retry: draft.enabled && next.run?.close?.outcome === "failed",
+      cancel: active, runNow: draft.enabled && next.run?.waitingReason === "night_deferred",
     };
-    replaceTask(next);
-  } else {
-    const created = baseTask({
-      id: draft.id,
-      name: draft.name || draft.id,
-      enabled: draft.enabled,
-      command: draft.command,
-      args: [...draft.args],
-      workingDir: draft.workingDir,
-      autoStart: draft.autoStart,
-      elevated: draft.elevated,
-      notify: draft.notify,
-      ports: [...draft.ports],
-      panelUrl: draft.panelUrl,
-      healthType: draft.health.kind as TaskSnapshot["healthType"],
-      stop: { ...draft.stop, method: draft.stop.method as TaskSnapshot["stop"]["method"] },
-    });
-    snapshot.tasks = [...snapshot.tasks, created];
   }
+  taskDrafts.set(draft.id, structuredClone(draft));
+  if (existing) replaceTask(next);
+  else snapshot.tasks = [...snapshot.tasks, next];
   touchRevision();
+  snapshot.night.waitingJobs = snapshot.tasks.filter((task) => task.run?.phase === "queued").length;
   emitSnapshot();
   return { newRevision: revision, changed: true, snapshot: cloneSnapshot() };
 }
@@ -625,8 +886,8 @@ function archiveFiles(taskId: string) {
 
 const eventLines: string[] = (() => {
   const events: [string, string, Record<string, string>][] = [
-    ["app.start", "Rook 启动", { version: "0.1.0" }],
-    ["config.loaded", "配置加载完成", { tasks: "4" }],
+    ["app.start", "Rook 启动", { version: "0.2.0" }],
+    ["config.loaded", "配置加载完成", { tasks: String(tasks.length) }],
     ["schedule.window_enter", "进入运行时段", { task: "ykt-gateway" }],
     ["task.start", "启动脚本", { task: "ykt-gateway", reason: "schedule_window" }],
     ["task.start", "进程已拉起", { task: "campus-net", reason: "auto_start" }],
@@ -655,15 +916,36 @@ const eventLines: string[] = (() => {
   return out;
 })();
 
+function appendRunEvent(taskId: string, run: RunView) {
+  const event = run.phase === "queued" ? "run.queued" : run.phase === "closed" ? "run.closed" : "run.phase";
+  eventLines.push(JSON.stringify({
+    ts: new Date(run.close?.closedAt ?? (run.phase === "queued" ? run.createdAt : Date.now())).toISOString(),
+    level: "INFO",
+    event,
+    message: run.close?.message ?? "运行阶段已提交",
+    fields: { task: taskId, run: run.runId, attempt: run.attempt, phase: run.phase, action: run.currentAction },
+  }));
+}
+
+for (const task of tasks) {
+  if (task.run) appendRunEvent(task.id, task.run);
+}
+
 // ---------- 配置文本 ----------
 
-const configText = [
+let configText = [
   "# Rook 配置文件（演示模式，不会写盘）",
+  "version = 3",
   "[app]",
   "confirm_exit = true",
   "",
   "[supervisor]",
   "watch_config = true",
+  "",
+  "[night]",
+  "enabled = true",
+  'start = "23:00"',
+  'end = "07:00"',
   "",
   "[[tasks]]",
   'id = "ykt-gateway"',
@@ -680,6 +962,132 @@ const configText = [
   "[tasks.schedule]",
   "enabled = true",
 ].join(String.fromCharCode(10));
+
+let previousConfigText = configText;
+
+function nightSection(lines: string[]) {
+  const startIndex = lines.findIndex((line) => /^\s*\[night\]\s*(?:#.*)?$/.test(line));
+  const endIndex = lines.findIndex((line, index) => index > startIndex && /^\s*\[/.test(line));
+  return { startIndex, endIndex: endIndex < 0 ? lines.length : endIndex };
+}
+
+function withNightSettings(text: string, settings: NightSettings): string {
+  const lines = text.split(/\r?\n/);
+  const { startIndex, endIndex } = nightSection(lines);
+  const fields = [
+    ["enabled", String(settings.enabled)],
+    ["start", JSON.stringify(settings.start)],
+    ["end", JSON.stringify(settings.end)],
+  ];
+  if (startIndex < 0) return [...lines, "", "[night]", ...fields.map(([key, value]) => key + " = " + value)].join("\n");
+  const body = lines.slice(startIndex + 1, endIndex);
+  for (const [key, value] of fields) {
+    const pattern = new RegExp(`^(\\s*${key}\\s*=\\s*)(?:true|false|"[^"]*")`);
+    const index = body.findIndex((line) => pattern.test(line));
+    if (index < 0) body.push(key + " = " + value);
+    else body[index] = body[index].replace(pattern, (_, prefix: string) => prefix + value);
+  }
+  return [...lines.slice(0, startIndex + 1), ...body, ...lines.slice(endIndex)].join("\n");
+}
+
+function updateMockNight(text: string) {
+  const lines = text.split(/\r?\n/);
+  const { startIndex, endIndex } = nightSection(lines);
+  const fields = startIndex < 0 ? "" : lines.slice(startIndex + 1, endIndex).join("\n");
+  const enabled = /^\s*enabled\s*=\s*true\b/m.test(fields);
+  const start = /^\s*start\s*=\s*"((?:[01]\d|2[0-3]):[0-5]\d)"/m.exec(fields)?.[1] ?? "23:00";
+  const end = /^\s*end\s*=\s*"((?:[01]\d|2[0-3]):[0-5]\d)"/m.exec(fields)?.[1] ?? "07:00";
+  const now = new Date();
+  const time = [now.getHours(), now.getMinutes()].map((value) => String(value).padStart(2, "0")).join(":");
+  const isNight = enabled && (start < end ? start <= time && time < end : time >= start || time < end);
+  const boundary = isNight ? end : start;
+  const [hour, minute] = boundary.split(":").map(Number);
+  snapshot.night = {
+    ...snapshot.night, enabled, start, end, mode: isNight ? "night" : "normal",
+    nextSwitchAt: enabled ? atClock(boundary <= time ? 1 : 0, hour, minute) : null,
+  };
+  for (const task of snapshot.tasks) {
+    const run = task.run;
+    if (run?.waitingReason !== "night_deferred" || !task.job) continue;
+    const next: RunView = { ...run, waitingReason: isNight ? "night_deferred" : "queued", resumeAt: isNight ? snapshot.night.nextSwitchAt : null };
+    updateMockRun(task, next);
+    if (!isNight) void progressMockRun(task.id, next, task.job);
+  }
+}
+
+function checkConfigRevision(expectedRevision: string, taskId: string | null = null) {
+  if (expectedRevision !== revision) {
+    throw {
+      stage: "conflict",
+      message: "文件已被外部修改，请重新加载后再保存",
+      taskId,
+      currentRevision: revision,
+      code: null,
+      line: null,
+      col: null,
+    };
+  }
+}
+
+function saveMockWorkflow(
+  canvas: WorkflowCanvasDraft | null,
+  updates: WorkflowCanvasUpdate[],
+  expectedRevision: string,
+  taskId: string | null = null,
+): SaveConfigTextResult {
+  checkConfigRevision(expectedRevision, taskId);
+  const nextNodes = Object.entries(canvas?.nodes ?? {});
+  for (const [, { x, y }] of nextNodes) {
+    if (![x, y].every((coordinate) => Number.isInteger(coordinate) && coordinate >= 0 && coordinate <= 24_000)) {
+      throw { stage: "parse", message: "画布坐标须为 0–24000 的整数" };
+    }
+  }
+  const drafts = new Map(updates.map((update) => [update.taskId, update.draft]));
+  if (drafts.size !== updates.length) throw { stage: "parse", message: "编排变更包含重复的任务" };
+  const proposed = snapshot.tasks.map((task) => {
+    const draft = drafts.get(task.id);
+    return draft ? withWorkflow(task, draft) : task;
+  });
+  const changes = updates.flatMap(({ taskId: id, draft }) => {
+    const task = findTask(id);
+    const invalid = workflowError(task, draft, proposed);
+    if (invalid) throw { stage: "parse", message: invalid };
+    if (sameWorkflow(draft, workflowDraftOf(task))) return [];
+    const next = withWorkflow(task, draft);
+    if (draft.triggerKind === "after_service_success") next.allowedActions = { ...next.allowedActions, run: false, retry: false };
+    else if (task.trigger.kind === "after_service_success") {
+      next.allowedActions = { ...next.allowedActions, run: task.enabled && task.valid && (!task.run || task.run.phase === "closed") };
+    }
+    return [{ next, draft }];
+  });
+  const previous = snapshot.workflowCanvas?.nodes;
+  const canvasChanged = canvas !== null && (!previous || Object.keys(previous).length !== nextNodes.length ||
+    nextNodes.some(([id, { x, y }]) => !Object.hasOwn(previous, id) || previous[id].x !== x || previous[id].y !== y));
+  if (!canvasChanged && changes.length === 0) return { revision, changed: false, snapshot: cloneSnapshot() };
+  if (canvasChanged) {
+    snapshot.workflowCanvas = { nodes: Object.fromEntries(nextNodes.map(([id, { x, y }]) => [id, { x, y }])) };
+  }
+  for (const { next, draft } of changes) {
+    const run = next.run;
+    if (run?.phase === "queued" && run.attempt === 1 && run.trigger.kind === "after_success"
+      && draft.triggerKind !== "after_success") {
+      const skipped = closedRun(run, "skipped", Date.now());
+      skipped.close.reason = "skipped(config_changed)";
+      skipped.close.exitCode = null;
+      updateMockRun(next, skipped, false);
+    } else {
+      replaceTask(next);
+    }
+    const saved = taskDrafts.get(next.id);
+    if (saved) taskDrafts.set(next.id, { ...saved, ...draft });
+  }
+  touchRevision();
+  for (const { next } of changes) {
+    if (next.waitingReady && mockDependencyReady(next)) void startTask(next.id);
+  }
+  emitSnapshot();
+  return { revision, changed: true, snapshot: cloneSnapshot() };
+}
 
 // ---------- 通知 ----------
 
@@ -774,6 +1182,42 @@ export const mockBackend: Backend = {
   startTask,
   stopTask,
   restartTask,
+  async runTask(id, operationId) {
+    const task = findTask(id);
+    if (task.trigger.kind === "after_service_success") {
+      throw { stage: "waiting_success", message: "请等待配置的上游业务成功回执" };
+    }
+    // 审查 R02：同一操作 ID 复用已有运行（双击/IPC 重发的去重语义）。
+    if (operationId) {
+      const existing = mockOperationRuns.get(`${id}:${operationId}`);
+      if (existing) return structuredClone(existing);
+    }
+    if (!task.allowedActions.run) throw { stage: "invalid_state", message: "任务当前无法运行" };
+    const run = beginMockRun(task);
+    if (operationId) mockOperationRuns.set(`${id}:${operationId}`, run);
+    return run;
+  },
+  async runTaskNow(runId) {
+    const { task, run } = mockTaskByRun(runId);
+    if (run.phase !== "queued" || !task.job) throw { stage: "invalid_run", message: "运行当前不在等待中" };
+    if (run.waitingReason !== "night_deferred") return structuredClone(run);
+    const next: RunView = { ...run, waitingReason: "queued", resumeAt: null };
+    updateMockRun(task, next);
+    void progressMockRun(task.id, next, task.job);
+    return structuredClone(next);
+  },
+  async retryRun(runId) {
+    const { task, run } = mockTaskByRun(runId);
+    if (!task.allowedActions.retry) throw { stage: "invalid_state", message: "运行当前不可重试" };
+    return beginMockRun(task, run);
+  },
+  async cancelRun(runId) {
+    const { task, run } = mockTaskByRun(runId);
+    if (!task.allowedActions.cancel) throw { stage: "invalid_state", message: "运行当前不可取消" };
+    const closed = closedRun(run, "cancelled", Date.now());
+    updateMockRun(task, closed);
+    return structuredClone(closed);
+  },
 
   async readTaskLog(taskId, query = {}) {
     findTask(taskId);
@@ -817,31 +1261,43 @@ export const mockBackend: Backend = {
     return { path: CONFIG_PATH, text: configText, revision } satisfies ConfigTextView;
   },
   async saveConfigText(text, expectedRevision) {
-    if (expectedRevision !== revision) {
-      throw {
-        stage: "conflict",
-        message: "文件已被外部修改，未写入",
-        code: null,
-        taskId: null,
-        currentRevision: revision,
-        line: null,
-        col: null,
-      };
-    }
-    revision = nextRevision();
-    snapshot.configRevision = revision;
+    checkConfigRevision(expectedRevision);
+    if (text === configText) return { revision, changed: false, snapshot: cloneSnapshot() };
+    previousConfigText = configText;
+    configText = text;
+    touchRevision();
+    updateMockNight(text);
     emitSnapshot();
-    return { revision, changed: text !== configText, snapshot: cloneSnapshot() } satisfies SaveConfigTextResult;
+    return { revision, changed: true, snapshot: cloneSnapshot() } satisfies SaveConfigTextResult;
+  },
+  async saveNightSettings(settings, expectedRevision) {
+    checkConfigRevision(expectedRevision);
+    const invalid = validateNightWindow(settings.start, settings.end);
+    if (invalid) throw { stage: "parse", message: invalid };
+    return mockBackend.saveConfigText(withNightSettings(configText, settings), expectedRevision);
+  },
+  async saveWorkflow(taskId, draft, expectedRevision) {
+    return saveMockWorkflow(null, [{ taskId, draft }], expectedRevision, taskId);
+  },
+  async saveWorkflowCanvas(canvas, updates, expectedRevision) {
+    return saveMockWorkflow(canvas, updates, expectedRevision);
   },
   async restoreConfigBackup() {
-    revision = nextRevision();
-    snapshot.configRevision = revision;
+    configText = previousConfigText;
+    touchRevision();
+    updateMockNight(configText);
     emitSnapshot();
     return { revision, changed: true, snapshot: cloneSnapshot() } satisfies SaveConfigTextResult;
   },
 
+  async pickScriptFile() {
+    return null;
+  },
   async getTaskDefaults() {
     return defaultDraft();
+  },
+  async getJobDefaults() {
+    return defaultDraft("job");
   },
   async getTaskDraft(taskId) {
     return draftOf(findTask(taskId));
@@ -873,6 +1329,8 @@ export const mockBackend: Backend = {
       };
     }
     snapshot.tasks = snapshot.tasks.filter((task) => task.id !== taskId);
+    taskDrafts.delete(taskId);
+    snapshot.night.waitingJobs = snapshot.tasks.filter((task) => task.run?.phase === "queued").length;
     touchRevision();
     emitSnapshot();
     return { newRevision: revision, changed: true, snapshot: cloneSnapshot() } satisfies TaskDraftResult;

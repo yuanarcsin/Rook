@@ -146,6 +146,15 @@ mod tests {
     /// 测试基线：字段全部显式给出，便于逐项改动后比较分类。
     fn task() -> TaskConfig {
         TaskConfig {
+            kind: crate::config::TaskKind::Service,
+            night_policy: crate::config::NightPolicy::Keep,
+            trigger: crate::config::TriggerConfig {
+                kind: crate::config::TriggerKind::Manual,
+                task: None,
+                event: None,
+            },
+            requires_ready: None,
+            job: None,
             id: "alpha".to_owned(),
             name: "甲任务".to_owned(),
             enabled: true,

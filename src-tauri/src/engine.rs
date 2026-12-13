@@ -13,7 +13,7 @@
 //! 托盘/界面同时禁用；见 docs/02 §4）。配置加载/重载时：
 //!
 //! - 新任务 → 创建 `stopped` 实例；
-//! - 已有任务且实例处于 `stopped` → 用新配置替换（下一次 `start` 生效）；
+//! - 已停止任务保留最近一次退出信息；下一次启动始终按最新配置重建实例；
 //! - 已有任务处于 `starting` / `running` / `stopping` → 按 docs/02 §7.3 的
 //!   reconcile 语义处理（M3-6a，见下节）；
 //! - 任务从配置删除或校验失败 → `stopped` 实例直接丢弃；仍在运行/停止中的实例保留
@@ -105,13 +105,17 @@ use crate::config::{
     PowerConfig, TaskConfig, WatchSpec,
 };
 use crate::data_dir;
-use crate::health::{HealthMonitor, HealthState, HealthVerdict};
+use crate::health::{HealthMonitor, HealthState, HealthVerdict, ProbeOutcome, ProbeReport};
 use crate::ipc_error::IpcError;
+use crate::job::execute::ActionResult;
+use crate::job::state::RunRecord;
+
+pub(crate) mod jobs;
+mod night_mode;
 use crate::logging::Logging;
 use crate::logs;
-use crate::notifications::{
-    NotificationCenter, NotificationKind, RaisedNotification, TaskNotice, now_millis,
-};
+use crate::night::DayMode;
+use crate::notifications::{NotificationCenter, NotificationKind, TaskNotice, now_millis};
 use crate::process::limits::{self, LimitTracker, ProcessSample};
 use crate::restart::{
     Decision, Reason, RestartEvent, RestartMachine, RestartPolicy, RestartSeed, RestartSnapshot,
@@ -137,8 +141,11 @@ use crate::schedule::{Schedule, now_local, window_end_rfc3339};
 use crate::shutdown::{ExitReason, ShutdownCoordinator, ShutdownOutcome};
 use crate::snapshot::{RuntimeView, Snapshot, SupervisorView};
 use crate::state_store::{
-    DesiredOverride, LoadStatus, PersistedState, StateStore, TaskState, Timestamp,
+    DesiredOverride, LoadStatus, PersistedState, StateStore, StateWriter, TaskState, Timestamp,
 };
+pub(crate) use jobs::ActionJob;
+use jobs::JobPlan;
+use night_mode::NightNotifications;
 
 /// 后台调度线程的 tick 间隔（要求 200–500ms；事件/命令会额外唤醒）。
 pub(crate) const SCHEDULER_TICK: Duration = Duration::from_millis(250);
@@ -228,6 +235,12 @@ impl StopCause {
 
 /// 单任务的监督状态（M3-4b）。
 pub(crate) struct TaskSupervisor {
+    /// 当前实例最近一轮成功探测。失败、实例替换及监视器重建时清除。
+    ready_probe: Option<ReadyProbe>,
+    /// 依赖任务须等当前观察基线内出现真实的心跳内容变化。
+    ready_heartbeat_stamp: Option<PowerStamp>,
+    /// 已有的用户启动或入窗启动，等上游业务就绪后派发。
+    waiting_start: Option<WaitingServiceStart>,
     /// 重启/退避/熔断决策机。
     machine: RestartMachine,
     /// 当前实例的健康监视器；无进程时为 None。
@@ -279,6 +292,9 @@ impl TaskSupervisor {
     fn new(machine: RestartMachine, interval: Duration) -> Self {
         Self {
             machine,
+            ready_probe: None,
+            ready_heartbeat_stamp: None,
+            waiting_start: None,
             monitor: None,
             instance_id: None,
             previous_instance_id: None,
@@ -307,9 +323,77 @@ impl TaskSupervisor {
     /// 所有"实例已结束/被替换"的路径都必须走这里，保证迟到的旧 Starting
     /// 能被 previous 拒绝，而不是在 `instance_id == None` 时被误接受。
     fn clear_instance(&mut self) {
+        self.ready_probe = None;
+        self.ready_heartbeat_stamp = None;
         if let Some(previous) = self.instance_id.take() {
             self.previous_instance_id = Some(previous);
         }
+    }
+}
+
+#[derive(Clone)]
+struct WaitingServiceStart {
+    reason: StartReason,
+    window_key: Option<String>,
+}
+
+struct ReadyProbe {
+    instance_id: String,
+    at: Instant,
+    stamp: PowerStamp,
+    workflow_ready: Option<bool>,
+    success: Option<crate::health::ServiceSuccess>,
+}
+
+impl ReadyProbe {
+    fn capture(
+        report: &ProbeReport,
+        instance_id: &str,
+        stamp: PowerStamp,
+        now: Instant,
+        heartbeat_stamp: &mut Option<PowerStamp>,
+    ) -> Option<Self> {
+        if report.outcome != ProbeOutcome::Healthy {
+            return None;
+        }
+        let at = if let Some(heartbeat) = &report.heartbeat {
+            if heartbeat.changed {
+                *heartbeat_stamp = Some(stamp);
+            }
+            if *heartbeat_stamp != Some(stamp) {
+                return None;
+            }
+            now.checked_sub(heartbeat.age?)?
+        } else {
+            now.checked_add(report.latency)?
+        };
+        Some(Self {
+            instance_id: instance_id.to_owned(),
+            at,
+            stamp,
+            workflow_ready: report
+                .heartbeat
+                .as_ref()
+                .and_then(|heartbeat| heartbeat.workflow_ready),
+            success: report
+                .heartbeat
+                .as_ref()
+                .and_then(|heartbeat| heartbeat.success.clone()),
+        })
+    }
+
+    fn is_fresh(
+        &self,
+        instance_id: Option<&str>,
+        stamp: PowerStamp,
+        now: Instant,
+        max_age: Duration,
+    ) -> bool {
+        self.stamp == stamp
+            && instance_id == Some(self.instance_id.as_str())
+            && now
+                .checked_duration_since(self.at)
+                .is_some_and(|age| age <= max_age)
     }
 }
 
@@ -319,6 +403,9 @@ pub(crate) struct SchedulerWork {
     pub probes: Vec<ProbeJob>,
     pub starts: Vec<StartJob>,
     pub stops: Vec<StopJob>,
+    pub actions: Vec<Arc<ActionJob>>,
+    /// 需要在锁外写回的服务上下文（`light` 模式切换、审查 R01/R07）。
+    pub service_contexts: Vec<(String, Arc<TaskRuntime>)>,
     pub changed: bool,
 }
 
@@ -392,6 +479,21 @@ pub(crate) struct CommandPlan {
 
 /// 引擎状态：最近一次加载结果 + 任务运行时 + 供界面使用的快照。
 pub(crate) struct Engine {
+    day_mode: DayMode,
+    day_mode_computed_for: Option<chrono::NaiveDateTime>,
+    day_mode_computed_at: Option<(Instant, Timestamp)>,
+    night_next_boundary: Option<chrono::NaiveDateTime>,
+    night_window_start: Option<chrono::NaiveDateTime>,
+    night_notifications: NightNotifications,
+    next_deferred_job_start_at: Option<Timestamp>,
+    runs: HashMap<String, RunRecord>,
+    run_seq: u64,
+    cancel_requested: HashSet<String>,
+    run_plans: HashMap<String, JobPlan>,
+    pending_action_results: HashMap<String, (Arc<ActionJob>, ActionResult, Timestamp)>,
+    pending_window_triggers: Vec<(String, String)>,
+    job_save_errors: HashSet<String>,
+    job_recovery_pending: bool,
     pub(crate) args: CliArgs,
     /// 启动时的工作目录：dev profile 的 `.dev-data` 相对它解析。
     pub(crate) cwd: PathBuf,
@@ -400,6 +502,8 @@ pub(crate) struct Engine {
     pub(crate) loaded: Option<LoadedConfig>,
     /// 最近一次生成的快照（含运行时视图）。
     pub(crate) snapshot: Snapshot,
+    /// 按持有引擎锁时的生成顺序编号，独立于可替换的快照、配置代际和 state.json。
+    snapshot_sequence: u64,
     /// 每个有效任务一个运行时；`Arc` 便于命令与转发线程共享。
     pub(crate) runtimes: HashMap<String, Arc<TaskRuntime>>,
     /// 运行时事件发送端；每次新建实例都注册一份克隆。
@@ -408,6 +512,8 @@ pub(crate) struct Engine {
     pub(crate) state: PersistedState,
     /// 状态文件句柄；配置结构错误时为 `None`，不读写任何状态文件。
     pub(crate) state_store: Option<StateStore>,
+    /// 后台写线程：磁盘 I/O 在 Engine 锁外执行（审查 R01）。
+    pub(crate) state_writer: StateWriter,
     /// reload/start 竞态门：配置代际 + 每任务 in-flight 标记。
     pub(crate) gate: ReloadGate,
     /// 每任务监督状态（健康/重启/退避/自动启动排期）。
@@ -496,10 +602,27 @@ impl Engine {
             logging,
             loaded,
             snapshot,
+            snapshot_sequence: 0,
+            day_mode: DayMode::Normal,
+            day_mode_computed_for: None,
+            day_mode_computed_at: None,
+            night_next_boundary: None,
+            night_window_start: None,
+            night_notifications: NightNotifications::default(),
+            next_deferred_job_start_at: None,
+            runs: HashMap::new(),
+            run_seq: 0,
+            cancel_requested: HashSet::new(),
+            run_plans: HashMap::new(),
+            pending_action_results: HashMap::new(),
+            pending_window_triggers: Vec::new(),
+            job_save_errors: HashSet::new(),
+            job_recovery_pending: false,
             runtimes: HashMap::new(),
             events,
             state,
             state_store,
+            state_writer: StateWriter::spawn(),
             gate: ReloadGate::new(),
             supervisors: HashMap::new(),
             schedule_states: HashMap::new(),
@@ -521,6 +644,7 @@ impl Engine {
             watch_state,
             watch_handle: None,
         };
+        engine.restore_jobs(Timestamp::now());
         // 启动时就清理已从配置删除任务的状态；只有确实删除时才落盘，
         // 避免把损坏/未知版本恢复出的默认状态立刻覆盖原文件。
         if engine.prune_state_tasks() {
@@ -529,6 +653,7 @@ impl Engine {
         engine.sync_runtimes();
         let now = Instant::now();
         let wall_now = Timestamp::now();
+        engine.update_day_mode(now_local(), wall_now, now);
         // 启动时清理一次（核心/事件归档 + 所有任务日志归档）；失败只记录。
         engine.cleanup_expired_logs(now);
         engine.sync_supervisors(now, wall_now);
@@ -560,10 +685,27 @@ impl Engine {
             logging: crate::logging::Logging::for_test(),
             loaded: Some(loaded),
             snapshot,
+            snapshot_sequence: 0,
+            day_mode: DayMode::Normal,
+            day_mode_computed_for: None,
+            day_mode_computed_at: None,
+            night_next_boundary: None,
+            night_window_start: None,
+            night_notifications: NightNotifications::default(),
+            next_deferred_job_start_at: None,
+            runs: HashMap::new(),
+            run_seq: 0,
+            cancel_requested: HashSet::new(),
+            run_plans: HashMap::new(),
+            pending_action_results: HashMap::new(),
+            pending_window_triggers: Vec::new(),
+            job_save_errors: HashSet::new(),
+            job_recovery_pending: false,
             runtimes: HashMap::new(),
             events,
             state: PersistedState::default(),
             state_store: None,
+            state_writer: StateWriter::spawn(),
             gate: ReloadGate::new(),
             supervisors: HashMap::new(),
             schedule_states: HashMap::new(),
@@ -587,6 +729,7 @@ impl Engine {
         };
         engine.sync_runtimes();
         let now = Instant::now();
+        engine.update_day_mode(now_local(), Timestamp::now(), now);
         engine.sync_supervisors(now, Timestamp::now());
         engine.refresh_plugin_updates();
         engine.refresh();
@@ -647,6 +790,7 @@ impl Engine {
         // 代际在成功/失败都递增：in-flight 命令完成后会补一次 sync。
         self.gate.reload();
         self.sync_state_store();
+        self.reconcile_jobs();
         self.prune_state_tasks();
         let now = Instant::now();
         let wall_now = Timestamp::now();
@@ -656,6 +800,8 @@ impl Engine {
         self.reconcile_config_changes(now, wall_now, &previous);
         self.sync_runtimes();
         let added = self.sync_supervisors(now, wall_now);
+        self.update_day_mode(now_local(), wall_now, now);
+        self.sync_service_modes();
         // 新任务若满足 auto_start 条件，按错峰排期；已有 stopped 任务不因
         // 一次 reload 被重新拉起（用户 Stop 的 override 另有限制）。
         self.schedule_auto_start(now, wall_now, Some(&added));
@@ -703,8 +849,8 @@ impl Engine {
                 error = %error,
                 "配置文件变化未通过校验，保留当前配置与运行中任务"
             );
+            self.refresh();
         }
-        self.refresh();
         (self.snapshot.clone(), changed)
     }
 
@@ -758,6 +904,10 @@ impl Engine {
             }
         }
         logs::cleanup_task_logs(&dirs);
+        // 审查 R04：一次性任务的运行日志与上下文按 `runs/<run_id>/<attempt>/` 分目录，
+        // 既有清理遍历不到。这里按同样的保留期删除过期的尝试目录；当前活动运行
+        // 与其最近一次运行永远保留。
+        self.cleanup_job_attempts(retention_days);
         // 7 天保留之后执行 `[logs].max_total_mb` 全局总量上限（最旧归档优先）；
         // 失败只 warn，不阻塞启动/监督。
         let data_dir = loaded.data_dir.clone();
@@ -771,6 +921,18 @@ impl Engine {
             tracing::warn!(%error, "清理旧诊断包失败");
         }
         self.last_log_cleanup = Some(now);
+        // 审查 R04：去重键与窗口消费记录按同一保留期淘汰（每天一次）。
+        // `run_dedup` / `consumed_windows` 若无限增长会让 state.json 越来越大。
+        let pruned = self.state.prune_history(Timestamp::now(), retention_days);
+        if pruned > 0 {
+            tracing::info!(
+                event = "state.prune",
+                removed = pruned,
+                retention_days,
+                "已淘汰过期的触发去重与窗口消费记录"
+            );
+            self.persist();
+        }
     }
 
     /// 距上次清理满 24 小时才执行；配置尚未加载成功时跳过，下一轮重试。
@@ -783,6 +945,100 @@ impl Engine {
             .is_none_or(|last| now.duration_since(last) >= LOG_CLEANUP_INTERVAL);
         if due {
             self.cleanup_expired_logs(now);
+        }
+    }
+
+    /// 删除过期的一次性任务尝试目录（`logs/<task>/runs/<run_id>/<attempt>/`）。
+    ///
+    /// 只删“运行已关闭且关闭时刻早于保留期”的尝试；活动运行和最近一次运行
+    /// 永远保留，避免用户点开“查看本次日志”时目录已经不在。
+    fn cleanup_job_attempts(&self, retention_days: u32) {
+        if retention_days == 0 {
+            return;
+        }
+        let Some(loaded) = self.loaded.as_ref() else {
+            return;
+        };
+        let cutoff = Timestamp::now()
+            .datetime()
+            .checked_sub_signed(chrono::TimeDelta::days(i64::from(retention_days)))
+            .map(Timestamp::new);
+        let Some(cutoff) = cutoff else {
+            return;
+        };
+        // 正在使用的尝试：活动运行 + 每个任务最近一次关闭的运行。
+        let mut keep: HashSet<PathBuf> = HashSet::new();
+        for run in self.runs.values() {
+            if let Some(dir) = &run.log_dir {
+                keep.insert(dir.clone());
+            }
+        }
+        for run in &self.state.recent_runs {
+            if let Some(dir) = &run.log_dir {
+                keep.insert(dir.clone());
+            }
+        }
+        let mut removed = 0usize;
+        for task in loaded
+            .config
+            .tasks
+            .iter()
+            .filter(|task| task.kind == crate::config::TaskKind::Job)
+        {
+            let runs_root = task.logs.dir.join("runs");
+            let Ok(entries) = std::fs::read_dir(&runs_root) else {
+                continue;
+            };
+            for entry in entries.flatten() {
+                let attempt_root = entry.path();
+                if !attempt_root.is_dir() {
+                    continue;
+                }
+                // 目录名就是 run_id：已关闭且早于保留期才清。
+                let Some(run_id) = attempt_root.file_name().and_then(|name| name.to_str()) else {
+                    continue;
+                };
+                let closed_before = self
+                    .state
+                    .recent_runs
+                    .iter()
+                    .filter(|run| run.run_id == run_id)
+                    .map(|run| run.closed_at)
+                    .max()
+                    .is_some_and(|closed_at| closed_at < cutoff);
+                if !closed_before {
+                    continue;
+                }
+                for attempt in std::fs::read_dir(&attempt_root)
+                    .into_iter()
+                    .flatten()
+                    .flatten()
+                {
+                    let path = attempt.path();
+                    if !path.is_dir() || keep.contains(&path) {
+                        continue;
+                    }
+                    if std::fs::remove_dir_all(&path).is_ok() {
+                        removed += 1;
+                    }
+                }
+                // 整个 run 目录空了就顺手删掉。
+                if std::fs::read_dir(&attempt_root)
+                    .map(|mut iter| iter.next().is_none())
+                    .unwrap_or(false)
+                {
+                    let _ = std::fs::remove_dir(&attempt_root);
+                }
+            }
+        }
+        if removed > 0 {
+            tracing::info!(
+                event = "logs.cleanup",
+                scope = "job_attempts",
+                removed,
+                retention_days,
+                "已清理过期的一次性任务尝试目录"
+            );
         }
     }
 
@@ -804,7 +1060,7 @@ impl Engine {
     /// 让每任务监督状态与当前配置/state.json 对齐；返回本次新建的任务 id。
     ///
     /// - 已有且进程运行中：保留旧状态机/健康监视器（新策略下一实例生效）；
-    /// - 已有且已停止：按新策略重建状态机，但保留暂停/退避/失败计数记忆；
+    /// - 已有且已停止：更新策略，保留等待上游的启动、暂停、退避和失败计数；
     /// - 新任务：从 state.json 恢复种子（paused/needs_human/backoff）。
     fn sync_supervisors(&mut self, now: Instant, wall_now: Timestamp) -> Vec<String> {
         let mut added = Vec::new();
@@ -814,7 +1070,7 @@ impl Engine {
 
         let mut valid_ids = HashSet::new();
         for task in &loaded.config.tasks {
-            if !loaded.is_task_valid(&task.id) {
+            if task.kind == config::TaskKind::Job || !loaded.is_task_valid(&task.id) {
                 continue;
             }
             valid_ids.insert(task.id.clone());
@@ -826,31 +1082,43 @@ impl Engine {
                 .runtimes
                 .get(&task.id)
                 .is_none_or(|runtime| runtime.status() == TaskStatus::Stopped);
-            if let Some(supervisor) = self.supervisors.get_mut(&task.id) {
-                if stopped {
-                    let seed = supervisor.machine.seed();
-                    supervisor.machine = RestartMachine::restore(
-                        RestartPolicy::from_config(&task.restart),
-                        SystemRandom::new(),
-                        seed,
-                    );
-                    supervisor.health_interval = health_interval(task);
+            let policy = RestartPolicy::from_config(&task.restart);
+            let cancelled_retry = if let Some(supervisor) = self.supervisors.get_mut(&task.id) {
+                if !stopped {
+                    continue;
                 }
-                continue;
+                // 短脚本可能已经结束，转发线程还没来得及处理退出事件。
+                // 只更新策略，避免重建成 stopped 后把这次退出当成迟到事件。
+                supervisor.health_interval = health_interval(task);
+                let cancelled = supervisor
+                    .machine
+                    .update_idle_policy(policy, supervisor.pending_start);
+                if cancelled {
+                    supervisor.pending_start = false;
+                }
+                cancelled
+            } else {
+                let seed = restore_seed(task, self.state.task(&task.id), now, wall_now);
+                let had_retry = seed.next_retry_at.is_some();
+                let machine = RestartMachine::restore(policy, SystemRandom::new(), seed);
+                let cancelled =
+                    had_retry && machine.paused_reason() == Some(Reason::CrashNoRestart);
+                self.supervisors.insert(
+                    task.id.clone(),
+                    TaskSupervisor::new(machine, health_interval(task)),
+                );
+                added.push(task.id.clone());
+                cancelled
+            };
+            if cancelled_retry {
+                // 改成 never 后不再执行旧的退避计时，同时更新界面与落盘状态。
+                sync_state(
+                    self.state.task_mut(&task.id),
+                    &self.supervisors[&task.id].machine.snapshot(now),
+                    now,
+                    wall_now,
+                );
             }
-
-            let state = self.state.task(&task.id);
-            let seed = restore_seed(task, state, now, wall_now);
-            let machine = RestartMachine::restore(
-                RestartPolicy::from_config(&task.restart),
-                SystemRandom::new(),
-                seed,
-            );
-            self.supervisors.insert(
-                task.id.clone(),
-                TaskSupervisor::new(machine, health_interval(task)),
-            );
-            added.push(task.id.clone());
         }
 
         // 删除/失效任务：运行中实例保留 supervisor 直到 reconcile 停止完成；
@@ -885,7 +1153,7 @@ impl Engine {
         let mut inputs = Vec::new();
         let mut backoff_ids = Vec::new();
         for task in &loaded.config.tasks {
-            if !loaded.is_task_valid(&task.id) {
+            if task.kind == config::TaskKind::Job || !loaded.is_task_valid(&task.id) {
                 continue;
             }
             if let Some(only) = only
@@ -950,10 +1218,13 @@ impl Engine {
     }
 
     /// 数据目录变化时切换到新的 state.json；否则保留内存中的最新状态。
-    fn sync_state_store(&mut self) {
+    fn sync_state_store(&mut self) -> bool {
+        if !self.runs.is_empty() {
+            return false;
+        }
         let Some(loaded) = self.loaded.as_ref() else {
             // 结构错误：继续使用上一次的状态文件与原内存状态，等待修复。
-            return;
+            return false;
         };
         let candidate = StateStore::in_dir(&loaded.data_dir);
         if self
@@ -961,12 +1232,14 @@ impl Engine {
             .as_ref()
             .is_some_and(|store| store.path() == candidate.path())
         {
-            return;
+            return false;
         }
         let loaded_state = candidate.load();
         log_load_status(&candidate, &loaded_state.status);
         self.state_store = Some(candidate);
         self.state = loaded_state.state;
+        self.restore_jobs(Timestamp::now());
+        true
     }
 
     /// 配置里已删除的任务：清理 state.json 中对应的持久状态。
@@ -1068,18 +1341,20 @@ impl Engine {
         self.persist();
     }
 
-    /// 按需保存 state.json。失败只记日志：状态缓存不可用不应影响任务运行。
+    /// 按需保存 state.json：只把快照排进后台写队列，**不持锁做磁盘 I/O**。
+    ///
+    /// 失败只记日志（写线程负责）：状态缓存不可用不应影响任务运行。需要
+    /// “落盘成功后才继续”的路径（任务运行提交）用 [`Self::persist_blocking`]。
     pub(crate) fn persist(&self) {
         let Some(store) = self.state_store.as_ref() else {
             return;
         };
-        if let Err(error) = store.save(&self.state) {
-            tracing::warn!(
-                path = %store.path().display(),
-                error = %error,
-                "保存 state.json 失败（不影响任务运行）"
-            );
-        }
+        self.state_writer.queue(store.clone(), self.state.clone());
+    }
+
+    /// 等待后台写线程排空（退出前调用，确保最后的意图已落盘）。
+    pub(crate) fn flush_state(&self, timeout: Duration) -> bool {
+        self.state_writer.flush(timeout)
     }
 
     /// 退出流程的幂等门（与托盘/会话结束共用）。
@@ -1112,7 +1387,10 @@ impl Engine {
             .as_ref()
             .map(|loaded| loaded.config.app.confirm_exit)
             .unwrap_or(true);
-        (running, confirm)
+        (
+            running + self.runs.values().filter(|run| run.dispatched).count(),
+            confirm,
+        )
     }
 
     /// 退出流程第一阶段（锁内）：置位 `shutting_down`、标记停止来源、保存 state，
@@ -1129,6 +1407,7 @@ impl Engine {
             return None;
         }
         self.shutting_down = true;
+        self.stop_jobs_for_shutdown();
         let deadline = Instant::now() + budget;
         // 退出前保存：即便随后某个任务停止失败，state 也已是可恢复的最新意图。
         self.persist();
@@ -1193,6 +1472,7 @@ impl Engine {
         }
         self.state.ui.tray_hint_pending = true;
         self.snapshot.tray_hint_pending = true;
+        self.advance_snapshot_sequence();
         self.persist();
     }
 
@@ -1204,6 +1484,7 @@ impl Engine {
         self.state.ui.tray_hint_pending = false;
         self.state.ui.tray_hint_shown = true;
         self.snapshot.tray_hint_pending = false;
+        self.advance_snapshot_sequence();
         self.persist();
     }
 
@@ -1229,7 +1510,7 @@ impl Engine {
 
         let mut desired = HashSet::new();
         for task in &loaded.config.tasks {
-            if !loaded.is_task_valid(&task.id) {
+            if task.kind == config::TaskKind::Job || !loaded.is_task_valid(&task.id) {
                 continue;
             }
             desired.insert(task.id.clone());
@@ -1244,21 +1525,20 @@ impl Engine {
                 continue;
             }
 
-            let keep_old = self
-                .runtimes
-                .get(&task.id)
-                .is_some_and(|runtime| runtime.status() != TaskStatus::Stopped);
-            if keep_old {
-                tracing::debug!(
-                    task = %task.id,
-                    "任务运行中，保留当前实例（配置变更由 reconcile 按 apply_changes 处理）"
-                );
+            // 日志与退出状态属于最近一次运行。调整顺序、改名、保存其他任务时
+            // 不要替换已完成的实例。手动、自动启动都会重新读取最新配置。
+            if self.runtimes.get(&task.id).is_some_and(|runtime| {
+                runtime.status() != TaskStatus::Stopped
+                    || (runtime.spec().logs.dir == task.logs.dir
+                        && runtime.snapshot().instance_id.is_some())
+            }) {
                 continue;
             }
 
             let spec =
                 TaskSpec::from_config_with_paths(task, &loaded.data_dir, &loaded.config_path);
             let runtime = Arc::new(TaskRuntime::with_events(spec, self.events.clone()));
+            self.set_service_mode(&task.id, &runtime);
             // 被替换的实例处于 stopped，Drop 立即返回，不会阻塞配置加载。
             if self.runtimes.insert(task.id.clone(), runtime).is_some() {
                 tracing::debug!(task = %task.id, "已按新配置重建任务运行时");
@@ -1321,6 +1601,12 @@ impl Engine {
         self.plugin_updates = updates;
     }
 
+    /// 只在产生新视图时调用。读快照、复制回包和空闲调度都不分配序号。
+    fn advance_snapshot_sequence(&mut self) {
+        self.snapshot_sequence = self.snapshot_sequence.saturating_add(1);
+        self.snapshot.sequence = self.snapshot_sequence;
+    }
+
     /// 把运行时视图与恢复的监督状态填进快照（只更新快照里存在的任务）。
     pub(crate) fn refresh(&mut self) {
         // 先复制时段配置，避免在可变借用 snapshot.tasks 时再借用 loaded。
@@ -1336,6 +1622,13 @@ impl Engine {
                     .collect()
             })
             .unwrap_or_default();
+        let now = Instant::now();
+        let waiting: HashSet<_> = self
+            .supervisors
+            .keys()
+            .filter(|id| self.waiting_for_ready(id, now))
+            .cloned()
+            .collect();
         for task in &mut self.snapshot.tasks {
             task.runtime = self
                 .runtimes
@@ -1362,6 +1655,25 @@ impl Engine {
             .to_owned();
             task.allowed_actions =
                 crate::snapshot::compute_allowed_actions(task.valid, task.enabled, runtime_status);
+            // 自动重试排队时没有进程可停，但 Stop 仍能取消定时器和待启动意图。
+            if runtime_status == Some("stopped")
+                && task.valid
+                && self.supervisors.get(&task.id).is_some_and(|supervisor| {
+                    supervisor.machine.status() == RestartStatus::Backoff
+                        || supervisor.pending_start
+                        || supervisor.auto_start_at.is_some()
+                        || supervisor.waiting_start.is_some()
+                })
+            {
+                task.allowed_actions.stop = true;
+            }
+            task.waiting_ready = task.valid && task.enabled && waiting.contains(&task.id);
+            if task.waiting_ready {
+                task.display_status = "waiting".to_owned();
+                task.allowed_actions.start = false;
+                task.allowed_actions.restart = false;
+                task.allowed_actions.stop = true;
+            }
             // C8：插件任务的"可更新"标记（配置加载时已比对好清单版本）。
             if let Some(plugin) = task.plugin.as_mut() {
                 plugin.update_available = self.plugin_updates.contains(&task.id);
@@ -1373,6 +1685,8 @@ impl Engine {
                 task.schedule = crate::snapshot::ScheduleView::from_config(schedule);
             }
         }
+        self.project_jobs();
+        self.project_night();
         // B1/C3：退出确认配置与一次性托盘提示（都来自当前内存状态）。
         self.snapshot.confirm_exit = self
             .loaded
@@ -1382,6 +1696,7 @@ impl Engine {
         self.snapshot.tray_hint_pending = self.state.ui.tray_hint_pending;
         // 配置监听状态：watcher 线程只更新共享状态，这里复制进快照。
         self.snapshot.config_watch = self.watch_state.view();
+        self.advance_snapshot_sequence();
     }
 
     /// 命令前置检查 + 登记 in-flight。
@@ -1391,7 +1706,33 @@ impl Engine {
         &mut self,
         id: &str,
         action: Action,
-    ) -> Result<CommandPlan, IpcError> {
+    ) -> Result<Option<CommandPlan>, IpcError> {
+        if self.shutdown_started() && !matches!(action, Action::Stop) {
+            return Err(IpcError::with_task(
+                "invalid_state",
+                "应用正在退出",
+                Some(id.to_owned()),
+            ));
+        }
+        if self
+            .loaded
+            .as_ref()
+            .and_then(|loaded| loaded.config.task(id))
+            .is_some_and(|task| task.kind == config::TaskKind::Job)
+        {
+            return Err(IpcError::with_task(
+                "job_task",
+                "一次性任务请使用「运行一次」",
+                Some(id.to_owned()),
+            ));
+        }
+        if self.task_has_job(id) {
+            return Err(IpcError::with_task(
+                "invalid_state",
+                "一次性运行正在收尾",
+                Some(id.to_owned()),
+            ));
+        }
         let Some(runtime) = self.runtimes.get(id).cloned() else {
             return Err(self.unknown_task_error(id));
         };
@@ -1409,13 +1750,13 @@ impl Engine {
             };
             self.prepare_manual_supervision(id, Action::Stop);
             let timeout = runtime.spec().watch.stop_timeout;
-            return Ok(CommandPlan {
+            return Ok(Some(CommandPlan {
                 runtime,
                 previous: None,
                 timeout,
                 generation,
                 context: None,
-            });
+            }));
         }
 
         let (valid, enabled, spec) = {
@@ -1464,6 +1805,23 @@ impl Engine {
                 Some(id.to_owned()),
             ));
         }
+        if !self.gate.is_in_flight(id) && !self.ready_ok(id, Instant::now()) {
+            if status != TaskStatus::Stopped {
+                return Err(IpcError::with_task(
+                    "waiting_ready",
+                    "上游尚未就绪，当前实例继续运行",
+                    Some(id.to_owned()),
+                ));
+            }
+            let window_key = self.current_schedule_key(id);
+            let supervisor = self.supervisors.get_mut(id).expect("存在可启动的监督任务");
+            supervisor.waiting_start = Some(WaitingServiceStart {
+                reason: StartReason::UserStart,
+                window_key,
+            });
+            self.wake();
+            return Ok(None);
+        }
         let Some(generation) = self.gate.try_begin_command(id) else {
             return Err(IpcError::with_code(
                 "invalid_state",
@@ -1479,6 +1837,7 @@ impl Engine {
         // 的 restartPending 就是靠这一步落地），旧实例先停止再换表。
         let (runtime, previous) = if status == TaskStatus::Stopped {
             let fresh = Arc::new(TaskRuntime::with_events(spec, self.events.clone()));
+            self.set_service_mode(id, &fresh);
             self.runtimes.insert(id.to_owned(), Arc::clone(&fresh));
             tracing::debug!(task = %id, "任务已停止，按当前配置重建运行时");
             (fresh, None)
@@ -1491,13 +1850,13 @@ impl Engine {
         };
         self.prepare_manual_supervision(id, action);
         let timeout = runtime.spec().watch.stop_timeout;
-        Ok(CommandPlan {
+        Ok(Some(CommandPlan {
             runtime,
             previous,
             timeout,
             generation,
             context: Some(context),
-        })
+        }))
     }
 
     /// Restart 时旧实例已停止：把运行时表切换到新配置的实例。
@@ -1505,6 +1864,7 @@ impl Engine {
     /// 在停止成功之后、启动之前调用（持 Engine 锁），避免停止失败时把仍在
     /// 运行的旧实例从表里换掉。
     pub(crate) fn install_restart_runtime(&mut self, id: &str, runtime: Arc<TaskRuntime>) {
+        self.set_service_mode(id, &runtime);
         self.runtimes.insert(id.to_owned(), runtime);
     }
 
@@ -1560,6 +1920,7 @@ impl Engine {
         supervisor.expect_start = false;
         supervisor.pending_start = false;
         supervisor.auto_start_at = None;
+        supervisor.waiting_start = None;
         supervisor.health_startup_failure = false;
         supervisor.stop_retry_at = None;
         supervisor.stop_retry_count = 0;
@@ -1626,14 +1987,13 @@ impl Engine {
         changed
     }
 
-    /// 命令结束：清 in-flight、合并用户意图；若期间 reload 过则补一次同步。
+    /// 命令结束只清 in-flight，若期间 reload 过则补一次同步。
+    /// 用户意图已在命令开始时持久化，不可重复应用，否则会抹掉短脚本在
+    /// 命令线程回锁前产生的退出码对应的暂停状态、失败次数和退避时间。
     pub(crate) fn finish_command(&mut self, id: &str, action: Action, started_generation: u64) {
         let reloaded = self.gate.finish_command(id, started_generation);
-        if let Some(state) = self.state_task_mut(id) {
-            apply_user_intent(state, UserAction::from(action));
-        }
         if reloaded {
-            tracing::debug!(task = %id, "命令期间配置已重载，补一次运行时同步");
+            tracing::debug!(task = %id, action = action.as_str(), "命令期间配置已重载，补一次运行时同步");
             self.resync_after_reload();
         }
         self.wake();
@@ -1658,6 +2018,7 @@ impl Engine {
         supervisor.next_health_at = None;
         supervisor.pending_start = false;
         supervisor.auto_start_at = None;
+        supervisor.waiting_start = None;
         supervisor.health_startup_failure = false;
         // 用户 Stop 可接管正在重试的健康停止；保留 cleanup_on_stop（B3/B13）。
         supervisor.pending_stop = None;
@@ -1697,7 +2058,7 @@ impl Engine {
         let state = self.state.task_mut(id);
         sync_state(state, &snapshot, mono_now, wall_now);
         // Q4/Q15：用户意图（override/失败计数）在命令发出时立即持久化，
-        // 不等待阻塞的 stop/start 完成；finish_command 会再次幂等合并。
+        // 不等待阻塞的 stop/start 完成。
         apply_user_intent(state, UserAction::from(action));
         if matches!(action, Action::Start | Action::Restart) {
             // M3-5b：用户显式重试即"已处理"，再次失败可以重新通知。
@@ -1805,8 +2166,10 @@ impl Engine {
             let (valid, enabled) = {
                 let loaded = self.loaded.as_ref().expect("已检查存在");
                 match loaded.config.task(&task_id) {
-                    Some(task) => (loaded.is_task_valid(&task_id), task.enabled),
-                    None => (false, false),
+                    Some(task) if task.kind == config::TaskKind::Service => {
+                        (loaded.is_task_valid(&task_id), task.enabled)
+                    }
+                    _ => (false, false),
                 }
             };
             let action = reconcile_action(valid, enabled, Some(status));
@@ -2084,6 +2447,8 @@ impl Engine {
         let started = runtime_facts.as_ref().map(|(_, _, started, _)| *started);
         let supervisor = self.supervisors.get_mut(task_id).expect("已检查存在");
         supervisor.machine = machine;
+        supervisor.ready_probe = None;
+        supervisor.ready_heartbeat_stamp = None;
         supervisor.health_interval = interval;
         // Starting 实例按新 health 配置重算就绪计划（启动宽限/首健康策略）；
         // 状态机已 Running 的实例不需要 readiness。
@@ -3007,8 +3372,14 @@ impl Engine {
             name: &name,
             notify,
         };
-        self.notifications
-            .raise(Instant::now(), now_millis(), notice, kind, message)
+        let raised = self
+            .notifications
+            .raise(Instant::now(), now_millis(), notice, kind, message);
+        if raised && let Some(window) = self.night_window_start {
+            let item = self.notifications.pop_pending().expect("已入队的任务通知");
+            self.night_notifications.defer(window, item);
+        }
+        raised
     }
 
     /// 任务显示名（配置里没有该任务时退回 id）。
@@ -3045,16 +3416,27 @@ impl Engine {
             NotificationKind::RestartBudget => format!(
                 "任务 {name} 在重启时间窗内启动次数超过上限，已暂停自动重启。请检查崩溃原因后手动启动（手动启动会重新计数）。"
             ),
-            NotificationKind::StartFailed => format!(
-                "任务 {name} 启动失败且不会自动重启（{detail}）。请检查命令/端口后手动启动。"
-            ),
+            NotificationKind::StartFailed => {
+                let code = self
+                    .runtimes
+                    .get(task_id)
+                    .and_then(|runtime| runtime.snapshot().exit_code);
+                match code {
+                    Some(code) if code != 0 => {
+                        format!("「{name}」运行失败，退出码 {code}。请查看脚本日志后重试。")
+                    }
+                    _ => format!("「{name}」运行失败，已暂停。请检查启动配置和脚本日志后重试。"),
+                }
+            }
             NotificationKind::NeedsHuman => format!(
                 "任务 {name} 需要人工处理：{detail}。自动重启已暂停；脚本恢复后会自动继续监督，也可在任务上点「重启」立即重试。"
             ),
             NotificationKind::StopTimeout => {
                 format!("任务 {name} 停止超时，进程可能仍在运行：{detail}。请检查进程后手动处理。")
             }
-            NotificationKind::ConfigError => String::new(),
+            NotificationKind::ConfigError
+            | NotificationKind::JobFailed
+            | NotificationKind::NightDigest => String::new(),
         }
     }
 
@@ -3074,11 +3456,6 @@ impl Engine {
         );
         self.notifications
             .raise_config_error(Instant::now(), now_millis(), &fingerprint, message);
-    }
-
-    /// 取出待投递的通知（调用方必须在释放 Engine 锁之后调用）。
-    pub(crate) fn drain_notifications(&mut self) -> Vec<RaisedNotification> {
-        self.notifications.drain()
     }
 
     /// 任务级 `power.resume_grace_ms`（配置缺失/任务已删除时用配置默认值）。
@@ -3114,6 +3491,7 @@ impl Engine {
     /// [`auto_start_permitted`](Self::auto_start_permitted) 过滤，
     /// paused / needs_human / override 任务不会被唤醒顺带拉起。
     fn handle_power_resume(&mut self, now: Instant, wall: SystemTime) -> bool {
+        self.next_deferred_job_start_at = None;
         let wake = self.power.on_resume(now, wall);
         self.power_epoch = self.power_epoch.wrapping_add(1);
         tracing::warn!(
@@ -3168,6 +3546,7 @@ impl Engine {
 
     /// 检测到时钟跳变：只重置心跳新鲜度基线并给宽限，不触发重启。
     fn handle_clock_jump(&mut self, now: Instant, jump: ClockJump) -> bool {
+        self.next_deferred_job_start_at = None;
         self.power_epoch = self.power_epoch.wrapping_add(1);
         tracing::warn!(
             direction = jump.direction.as_str(),
@@ -3286,7 +3665,13 @@ impl Engine {
     ///
     /// 配置里的 `start_in_window`/`stop_outside` 只保留兼容，这里完全忽略。
     /// 决策本身在 [`crate::schedule::window::plan_window_tick`]（纯逻辑、可单测）。
-    fn schedule_work(&mut self, now: Instant, wall_now: Timestamp, work: &mut SchedulerWork) {
+    fn schedule_work(
+        &mut self,
+        now: Instant,
+        wall_now: Timestamp,
+        local_now: chrono::NaiveDateTime,
+        work: &mut SchedulerWork,
+    ) {
         let tasks = {
             let Some(loaded) = self.loaded.as_ref() else {
                 return;
@@ -3295,7 +3680,11 @@ impl Engine {
                 .config
                 .tasks
                 .iter()
-                .filter(|task| loaded.is_task_valid(&task.id) && task.schedule.enabled)
+                .filter(|task| {
+                    task.kind == config::TaskKind::Service
+                        && loaded.is_task_valid(&task.id)
+                        && task.schedule.enabled
+                })
                 .map(|task| (task.id.clone(), task.schedule.clone()))
                 .collect::<Vec<_>>()
         };
@@ -3305,7 +3694,7 @@ impl Engine {
         self.schedule_states
             .retain(|id, _| enabled_ids.contains(id));
 
-        let now_local = now_local();
+        let now_local = local_now;
         for (task_id, schedule) in tasks {
             if self.gate.is_in_flight(&task_id) {
                 continue;
@@ -3393,33 +3782,23 @@ impl Engine {
             match tick.action {
                 WindowAction::Start => {
                     let key = tick.window_key.clone().unwrap_or_default();
-                    let Some(job) =
-                        self.prepare_start_job(&task_id, now, false, StartReason::ScheduleStart)
-                    else {
-                        tracing::info!(
-                            task = %task_id,
-                            window = %key,
-                            "运行时段已到，但监督状态/配置不允许自动启动"
-                        );
-                        continue;
-                    };
-                    let decision = {
-                        let supervisor = self.supervisors.get_mut(&task_id).expect("已检查存在");
-                        supervisor.machine.handle(RestartEvent::StartRequested, now)
-                    };
-                    work.changed |= self.apply_decision(&task_id, &decision, now, wall_now);
-                    if let Some(supervisor) = self.supervisors.get_mut(&task_id) {
-                        supervisor.pending_start = false;
-                        supervisor.auto_start_at = None;
+                    if self.ready_ok(&task_id, now) {
+                        self.start_in_window(&task_id, &key, now, wall_now, work);
+                    } else if let Some(supervisor) = self.supervisors.get_mut(&task_id)
+                        && supervisor.waiting_start.as_ref().is_none_or(|pending| {
+                            pending.reason == StartReason::ScheduleStart
+                                || pending
+                                    .window_key
+                                    .as_ref()
+                                    .is_some_and(|prior| prior != &key)
+                        })
+                    {
+                        supervisor.waiting_start = Some(WaitingServiceStart {
+                            reason: StartReason::ScheduleStart,
+                            window_key: Some(key),
+                        });
+                        work.changed = true;
                     }
-                    work.starts.push(job);
-                    work.changed = true;
-                    tracing::info!(
-                        event = "schedule.start",
-                        task = %task_id,
-                        window = %key,
-                        "运行时段开始，自动启动任务"
-                    );
                 }
                 WindowAction::Stop => {
                     // 无条件停止：不区分谁启动、不因 needs_human 跳过。
@@ -3453,15 +3832,28 @@ impl Engine {
 
     /// 调度线程一轮：先处理电源/时钟事件，再处理 Tick（退避/stable）、自动启动
     /// 到期、pending 启动与健康探测。
-    pub(crate) fn scheduler_work(&mut self, now: Instant) -> SchedulerWork {
+    pub(crate) fn scheduler_work(
+        &mut self,
+        now: Instant,
+        action_results: impl IntoIterator<Item = (Arc<ActionJob>, ActionResult, Timestamp)>,
+    ) -> SchedulerWork {
+        let wall_now = Timestamp::now();
+        let local_now = now_local();
+        // 同一次采样覆盖普通 tick、电源唤醒和时钟跳变，先更新模式再裁决完成回执。
+        let mut work = SchedulerWork {
+            changed: self.update_day_mode(local_now, wall_now, now),
+            ..SchedulerWork::default()
+        };
+        for (job, result, finished_at) in action_results {
+            work.changed |= self.submit_action_result(job, result, finished_at, wall_now);
+        }
         // B1：退出流程开始后不再自动拉起/探测/重排任何任务；停止由退出流程在锁外执行。
         if self.shutting_down {
-            return SchedulerWork::default();
+            return work;
         }
-        let wall_now = Timestamp::now();
+        work.changed |= self.state_store.is_some() && self.sync_state_store();
         // 至少每天清理一次过期日志（运行中生效；失败只记录，不影响调度）。
         self.maybe_cleanup_expired_logs(now);
-        let mut work = SchedulerWork::default();
 
         // 0) M3-6b：先处理电源/时钟事件，再决定本轮是否推进计时器。
         //    顺序必须是 suspend → resume → tick：resume 会重设 tick 基线，
@@ -3545,7 +3937,8 @@ impl Engine {
         }
 
         // 1c) 每周运行时段（2026-11-04）：进入窗口自动启动、离开窗口自动停止。
-        self.schedule_work(now, wall_now, &mut work);
+        self.schedule_work(now, wall_now, local_now, &mut work);
+        self.start_waiting_services(&ids, now, wall_now, &mut work);
 
         // 2) 自动启动排期到期（错峰/启动时计划）。
         for task_id in &ids {
@@ -3583,6 +3976,9 @@ impl Engine {
                 if let Some(supervisor) = self.supervisors.get_mut(task_id) {
                     supervisor.auto_start_at = None;
                 }
+                continue;
+            }
+            if !self.ready_ok(task_id, now) {
                 continue;
             }
             let Some(job) = self.prepare_start_job(task_id, now, false, StartReason::Autostart)
@@ -3702,6 +4098,15 @@ impl Engine {
             work.changed = true;
         }
 
+        self.job_work(wall_now, &mut work);
+        work.changed |= self.snapshot.tasks.iter().any(|task| {
+            task.kind == "service"
+                && task.waiting_ready
+                    != (task.valid && task.enabled && self.waiting_for_ready(&task.id, now))
+        });
+        // 7) `light` 服务上下文待写回：锁内只收集 Arc，写盘在调度线程锁外执行
+        //    （审查 R01/R07）。写失败会保留 pending，下一轮自动重试。
+        work.service_contexts = self.pending_service_contexts();
         work
     }
 
@@ -3712,11 +4117,14 @@ impl Engine {
     fn prepare_start_job(
         &mut self,
         task_id: &str,
-        _now: Instant,
+        now: Instant,
         auto_restart: bool,
         reason: StartReason,
     ) -> Option<StartJob> {
-        if !self.supervisors.contains_key(task_id) {
+        if !self.supervisors.contains_key(task_id)
+            || self.task_has_job(task_id)
+            || !self.ready_ok(task_id, now)
+        {
             return None;
         }
         let runtime = self.runtimes.get(task_id)?.clone();
@@ -3729,6 +4137,9 @@ impl Engine {
                 return None;
             }
             let task = loaded.config.task(task_id)?;
+            if task.kind != config::TaskKind::Service {
+                return None;
+            }
             let mut spec =
                 TaskSpec::from_config_with_paths(task, &loaded.data_dir, &loaded.config_path);
             spec.instance.start_reason = reason;
@@ -3738,6 +4149,7 @@ impl Engine {
         let context = spec.instance.clone();
         let generation = self.gate.try_begin_command(task_id)?;
         let fresh = Arc::new(TaskRuntime::with_events(spec, self.events.clone()));
+        self.set_service_mode(task_id, &fresh);
         self.runtimes.insert(task_id.to_owned(), Arc::clone(&fresh));
         let supervisor = self.supervisors.get_mut(task_id)?;
         supervisor.monitor = None;
@@ -3764,6 +4176,84 @@ impl Engine {
         })
     }
 
+    fn waiting_for_ready(&self, task_id: &str, now: Instant) -> bool {
+        self.supervisors.get(task_id).is_some_and(|supervisor| {
+            (supervisor.waiting_start.is_some()
+                || supervisor.pending_start
+                || supervisor.auto_start_at.is_some_and(|due| due <= now))
+                && !self.ready_ok(task_id, now)
+        })
+    }
+
+    fn start_in_window(
+        &mut self,
+        task_id: &str,
+        key: &str,
+        now: Instant,
+        wall_now: Timestamp,
+        work: &mut SchedulerWork,
+    ) {
+        let Some(job) = self.prepare_start_job(task_id, now, false, StartReason::ScheduleStart)
+        else {
+            return;
+        };
+        let supervisor = self.supervisors.get_mut(task_id).expect("已准备启动");
+        let decision = supervisor.machine.handle(RestartEvent::StartRequested, now);
+        self.apply_decision(task_id, &decision, now, wall_now);
+        let supervisor = self.supervisors.get_mut(task_id).expect("已准备启动");
+        supervisor.pending_start = false;
+        supervisor.auto_start_at = None;
+        supervisor.waiting_start = None;
+        work.starts.push(job);
+        work.changed = true;
+        tracing::info!(event = "schedule.start", task = %task_id, window = %key, "运行时段内启动任务");
+    }
+
+    fn start_waiting_services(
+        &mut self,
+        ids: &[String],
+        now: Instant,
+        wall_now: Timestamp,
+        work: &mut SchedulerWork,
+    ) {
+        let Some(loaded) = &self.loaded else { return };
+        let valid: Vec<_> = ids
+            .iter()
+            .filter_map(|id| {
+                let wait = self.supervisors.get(id)?.waiting_start.clone()?;
+                let task = loaded.config.task(id);
+                let in_window = wait
+                    .window_key
+                    .as_ref()
+                    .is_none_or(|key| self.current_schedule_key(id).as_ref() == Some(key));
+                let allowed = task
+                    .is_some_and(|task| task.enabled && task.kind == config::TaskKind::Service)
+                    && loaded.is_task_valid(id)
+                    && in_window
+                    && (wait.reason == StartReason::UserStart || self.schedule_start_permitted(id));
+                Some((id, wait, allowed))
+            })
+            .collect();
+        for (id, wait, allowed) in valid {
+            if !allowed {
+                self.supervisors
+                    .get_mut(id)
+                    .expect("等待启动的任务")
+                    .waiting_start = None;
+                work.changed = true;
+            } else if wait.reason == StartReason::ScheduleStart {
+                if let Some(key) = wait.window_key.as_deref() {
+                    self.start_in_window(id, key, now, wall_now, work);
+                }
+            } else if let Some(job) = self.prepare_start_job(id, now, false, StartReason::UserStart)
+            {
+                self.prepare_manual_supervision(id, Action::Start);
+                work.starts.push(job);
+                work.changed = true;
+            }
+        }
+    }
+
     /// 应用一次健康探测结果；可能返回需要执行的停止任务（健康失败）。
     pub(crate) fn apply_probe(
         &mut self,
@@ -3787,10 +4277,11 @@ impl Engine {
         // 直接丢弃——否则睡眠期间的"心跳过期"会被记成健康失败并触发停止。
         let suspended = self.power.is_suspended() || self.power_wiring.is_suspended();
         // 时钟跳变没有回调：用探测开始/结束两端的墙钟与单调样本再判一次。
+        let completed_mono = Instant::now();
         let probe_span_jump = clock_skew_between(
             capture.started_mono,
             capture.started_wall,
-            mono_now,
+            completed_mono,
             SystemTime::now(),
             CLOCK_JUMP_THRESHOLD,
         );
@@ -3836,6 +4327,20 @@ impl Engine {
         if !running {
             return (false, None);
         }
+        let was_ready = self.service_ready(task_id, completed_mono);
+        let supervisor = self.supervisors.get_mut(task_id).expect("已检查存在");
+        supervisor.ready_probe = monitor
+            .last_report()
+            .filter(|_| !verdict.suspended)
+            .and_then(|report| {
+                ReadyProbe::capture(
+                    report,
+                    instance_id,
+                    capture.stamp,
+                    mono_now,
+                    &mut supervisor.ready_heartbeat_stamp,
+                )
+            });
         let mut changed = false;
 
         if verdict.state_changed {
@@ -3884,6 +4389,9 @@ impl Engine {
         }
 
         if verdict.state == HealthState::Unhealthy {
+            if was_ready {
+                self.wake();
+            }
             tracing::warn!(
                 task = %task_id,
                 startup = verdict.startup_failure,
@@ -3915,6 +4423,9 @@ impl Engine {
         if let Some(supervisor) = self.supervisors.get_mut(task_id) {
             supervisor.monitor = Some(monitor);
             supervisor.next_health_at = Some(mono_now + interval);
+        }
+        if was_ready != self.service_ready(task_id, completed_mono) {
+            self.wake();
         }
         (changed, None)
     }
@@ -4298,7 +4809,214 @@ working_dir = "."
         assert_eq!(watch_poll_interval(&too_small), Duration::from_millis(500));
     }
 
+    // ---------------------------------------------------------------- 短脚本与取消自动重试
+
+    fn short_script(mode: &str, code: u32) -> String {
+        format!(
+            r#"
+version = 1
+[[tasks]]
+id = "quick"
+name = "短脚本"
+command = "cmd.exe"
+args = ["/d", "/c", "echo output & exit /b {code}"]
+working_dir = "."
+auto_start = false
+notify = true
+restart = {{ mode = "{mode}" }}
+"#
+        )
+    }
+
+    /// 让真实的短命进程在命令线程回锁之前完成，稳定复现事件转发线程先到的情况。
+    fn run_quick_script(engine: &mut Engine) {
+        let (tx, rx) = mpsc::channel();
+        engine.events = tx;
+        let start = engine
+            .begin_command("quick", Action::Start)
+            .unwrap()
+            .unwrap();
+        start
+            .runtime
+            .start_with_context(start.context.as_ref().unwrap())
+            .unwrap();
+        loop {
+            let event = rx.recv_timeout(Duration::from_secs(5)).unwrap();
+            engine.handle_runtime_event(&event, Instant::now(), Timestamp::now());
+            if matches!(event, RuntimeEvent::Stopped(_)) {
+                break;
+            }
+        }
+        engine.finish_command("quick", Action::Start, start.generation);
+        engine.refresh();
+    }
+
+    #[test]
+    fn snapshot_order_survives_config_reload_and_tray_hint() {
+        let dir = TestDir::new();
+        let script = short_script("never", 0);
+        let mut engine = Engine::for_test(load(&dir, &script));
+        engine.refresh();
+        let original = engine.snapshot.sequence;
+        engine.note_window_closed();
+        let closed = engine.snapshot.sequence;
+        assert!(closed > original);
+        engine.acknowledge_tray_hint();
+        let acknowledged = engine.snapshot.sequence;
+        assert!(acknowledged > closed);
+        engine.apply_watched_loaded(load(&dir, &script.replace("短脚本", "新名称")));
+        assert!(engine.snapshot.sequence > acknowledged);
+    }
+
+    #[test]
+    fn quick_script_success_keeps_output_and_exit_facts_without_an_alert() {
+        let dir = TestDir::new();
+        let script = short_script("never", 0);
+        let mut engine = Engine::for_test(load(&dir, &script));
+        run_quick_script(&mut engine);
+        assert_eq!(engine.notifications.pending_len(), 0);
+        assert_eq!(engine.snapshot.tasks[0].display_status, "stopped");
+        assert_eq!(
+            engine.state.task("quick").unwrap().last_reason.as_deref(),
+            Some("clean_exit")
+        );
+
+        // 改名、保存其他设置等无关重载不能抹去上次运行结果。
+        engine.apply_watched_loaded(load(&dir, &script.replace("短脚本", "新名称")));
+        let runtime = engine.snapshot.tasks[0].runtime.as_ref().unwrap();
+        assert_eq!(runtime.exit_code, Some(0));
+        assert_eq!(runtime.tree_empty, Some(true));
+        assert!(
+            std::fs::read_to_string(&runtime.log_path)
+                .unwrap()
+                .contains("output")
+        );
+        assert!(engine.scheduler_work(Instant::now(), []).starts.is_empty());
+    }
+
+    #[test]
+    fn quick_script_failure_survives_manual_command_completion() {
+        let dir = TestDir::new();
+        let mut engine = Engine::for_test(load(&dir, &short_script("never", 7)));
+        run_quick_script(&mut engine);
+        let task = &engine.snapshot.tasks[0];
+        assert_eq!(task.display_status, "paused");
+        assert_eq!(task.runtime.as_ref().unwrap().exit_code, Some(7));
+        assert!(task.allowed_actions.start);
+        assert_eq!(task.supervisor.consecutive_failures, 1);
+        assert_eq!(task.supervisor.next_retry_at, None);
+        assert_eq!(
+            task.supervisor.paused_reason.as_deref(),
+            Some("crash_no_restart")
+        );
+        let notices = engine.notifications.drain();
+        assert_eq!(notices.len(), 1);
+        assert!(notices[0].message.contains("退出码 7"));
+        assert!(engine.scheduler_work(Instant::now(), []).starts.is_empty());
+    }
+
+    #[test]
+    fn user_can_cancel_backoff_without_waiting_for_the_next_instance() {
+        let dir = TestDir::new();
+        let mut engine = Engine::for_test(load(&dir, &short_script("on-failure", 7)));
+        run_quick_script(&mut engine);
+        let task = &engine.snapshot.tasks[0];
+        assert_eq!(task.display_status, "backoff");
+        assert!(task.allowed_actions.stop);
+        assert!(task.supervisor.next_retry_at.is_some());
+        let retry = engine.supervisors["quick"].machine.next_retry_at().unwrap();
+        let stop = engine
+            .begin_command("quick", Action::Stop)
+            .unwrap()
+            .unwrap();
+        stop.runtime.stop(stop.timeout).unwrap();
+        engine.finish_command("quick", Action::Stop, stop.generation);
+        engine.refresh();
+        let task = &engine.snapshot.tasks[0];
+        assert_eq!(task.display_status, "stopped");
+        assert!(!task.allowed_actions.stop);
+        assert_eq!(task.supervisor.next_retry_at, None);
+        assert_eq!(task.supervisor.desired_override.as_deref(), Some("stopped"));
+        assert!(
+            engine
+                .scheduler_work(retry + Duration::from_secs(1), [])
+                .starts
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn switching_to_never_cancels_a_pending_retry() {
+        let dir = TestDir::new();
+        let mut engine = Engine::for_test(load(&dir, &short_script("on-failure", 7)));
+        run_quick_script(&mut engine);
+        let retry = engine.supervisors["quick"].machine.next_retry_at().unwrap();
+        engine.apply_watched_loaded(load(&dir, &short_script("never", 7)));
+        let task = &engine.snapshot.tasks[0];
+        assert_eq!(task.display_status, "paused");
+        assert_eq!(task.supervisor.next_retry_at, None);
+        assert!(task.allowed_actions.start);
+        assert!(
+            engine
+                .scheduler_work(retry + Duration::from_secs(1), [])
+                .starts
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn reload_handles_retry_waiting_for_an_upstream_without_losing_its_intent() {
+        let dir = TestDir::new();
+        let script = short_script("on-failure", 7);
+        let mut engine = Engine::for_test(load(&dir, &script));
+        run_quick_script(&mut engine);
+        let retry = engine.supervisors["quick"].machine.next_retry_at().unwrap();
+        let dependency = script.clone()
+            + r#"
+requires_ready = "source"
+[[tasks]]
+id = "source"
+name = "上游"
+command = "cmd.exe"
+working_dir = "."
+auto_start = false
+health = { type = "heartbeat", max_age_ms = 30000 }
+"#;
+        engine.apply_watched_loaded(load(&dir, &dependency));
+        assert!(engine.scheduler_work(retry, []).starts.is_empty());
+        assert!(engine.supervisors["quick"].pending_start);
+
+        engine.apply_watched_loaded(load(&dir, &dependency.replace("上游", "改名")));
+        assert_eq!(
+            engine.supervisors["quick"].machine.status(),
+            RestartStatus::Starting
+        );
+        assert!(engine.snapshot.tasks[0].waiting_ready);
+
+        // 重试已经到点，仍在等上游时撤销重启策略，不能在解除依赖后擅自启动。
+        engine.apply_watched_loaded(load(&dir, &short_script("never", 7)));
+        assert_eq!(engine.snapshot.tasks[0].display_status, "paused");
+        assert!(!engine.supervisors["quick"].pending_start);
+        assert!(engine.scheduler_work(retry, []).starts.is_empty());
+    }
+
     // ---------------------------------------------------------------- begin_command
+
+    #[test]
+    fn shutdown_rejects_new_manual_starts_and_restarts() {
+        let dir = TestDir::new();
+        let mut engine = Engine::for_test(load(&dir, TWO_TASKS));
+        engine
+            .begin_shutdown(ExitReason::User, Duration::from_secs(1))
+            .unwrap();
+        for action in [Action::Start, Action::Restart] {
+            let Err(error) = engine.begin_command("alpha", action) else {
+                panic!("退出流程开始后不能再拉起脚本");
+            };
+            assert_eq!(error.stage, "invalid_state");
+            assert!(!engine.gate.is_in_flight("alpha"));
+        }
+    }
 
     #[test]
     fn begin_command_rejects_unknown_task() {
@@ -4338,7 +5056,8 @@ working_dir = "."
 
         let plan = engine
             .begin_command("alpha", Action::Stop)
-            .expect("禁用任务仍要允许收敛进程");
+            .expect("禁用任务仍要允许收敛进程")
+            .unwrap();
 
         assert!(plan.context.is_none(), "Stop 不需要启动上下文");
         let loaded = engine.loaded.clone().expect("配置应已加载");
@@ -4372,7 +5091,8 @@ working_dir = "."
 
         let plan = engine
             .begin_command("alpha", Action::Start)
-            .expect("暂停任务应允许手动启动（用户意图优先）");
+            .expect("暂停任务应允许手动启动（用户意图优先）")
+            .unwrap();
 
         let context = plan.context.expect("Start 必须带启动上下文");
         assert_eq!(context.start_reason, StartReason::UserStart);

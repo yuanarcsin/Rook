@@ -97,7 +97,9 @@ impl Engine {
                 Some(id.to_owned()),
             ));
         }
-        Ok(task.logs.dir.clone())
+        Ok(self
+            .job_log_directory(id)
+            .unwrap_or_else(|| task.logs.dir.clone()))
     }
 
     /// 按当前配置解析任务的 `current.log` 路径。

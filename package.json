@@ -1,8 +1,8 @@
 {
   "name": "rook",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "private": true,
-  "description": "Rook：本机脚本的常驻值守",
+  "description": "Rook：本地脚本控制台",
   "type": "module",
   "packageManager": "pnpm@11.22.0",
   "engines": {

@@ -5,12 +5,13 @@
 //!   不依赖 mtime，也不受"编辑器改了又改回"影响；
 //! - 保存前先重读文件并比对 revision，不一致返回 [`EditorError::Conflict`]，
 //!   **绝不写文件**；
-//! - 内容先写同目录临时文件，再以该临时文件为 `--config` 走完整的
-//!   [`super::load`]（含结构校验），结构错误不落盘；任务级 issue 允许保存
+//! - 内容先写同目录临时文件，再按目标文件位置执行完整校验。
+//!   结构错误不落盘；任务级 issue 允许保存
 //!   （与 docs/02 §6.1 的严重级别一致）；
 //! - 校验通过后 `sync_all` + `rename` 原子替换，失败保留原文件并清理临时文件；
 //! - 替换前把上一版复制为 `<文件名>.bak`（只保留一份；备份失败只告警）；
-//! - 内容与当前文件字节相同则 no-op，避免"没改也触发重载"。
+//! - 首次显式保存 v1/v2 时备份旧配置和已有状态文件，使用相同版本后缀；
+//! - v3 内容与当前文件字节相同则 no-op，避免"没改也触发重载"。
 //!
 //! 本模块只做纯逻辑 + 文件操作：不依赖 Tauri，也不接受前端传入的路径。
 
@@ -23,9 +24,10 @@ use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use sha2::{Digest, Sha256};
+use toml_edit::{DocumentMut, Item, Table, TableLike, Value};
 
 use super::error::LoadError;
-use super::{LoadedConfig, Overrides, load};
+use super::{EnvVars, LoadContext, LoadedConfig, SystemEnv, load_bytes, migrate};
 
 /// revision 取 SHA-256 摘要的前 16 字节（32 个 hex 字符）。
 const REVISION_BYTES: usize = 16;
@@ -55,6 +57,13 @@ pub struct SaveOutcome {
     pub changed: bool,
     /// 本次内容的任务级问题/警告（结构错误不会走到这里）。
     pub issues: Vec<super::ConfigIssue>,
+}
+
+#[derive(Debug, serde::Deserialize)]
+pub struct NightSettings {
+    pub enabled: bool,
+    pub start: String,
+    pub end: String,
 }
 
 /// 编辑器错误；`stage` 与命令错误 DTO 的取值一一对应。
@@ -159,7 +168,7 @@ pub(crate) fn with_save_lock<T>(f: impl FnOnce() -> T) -> T {
 /// 结构错误返回 [`EditorError::Parse`]（原文件不受影响）；成功返回
 /// `(任务级问题/警告, 落盘后文件内容的 revision)`，由调用方决定如何呈现。
 ///
-/// C5：写入前若 `version == 1`，用 `toml_edit` 把它升到 2（保留注释与其它字段），
+/// 写入前用 `toml_edit` 把 v1/v2 升到 3（保留注释与其它字段），
 /// 因此落盘字节可能与入参不同，调用方**必须**使用返回的 revision，而不是自己
 /// 对入参字节重新计算。
 pub(crate) fn commit(
@@ -167,17 +176,121 @@ pub(crate) fn commit(
     bytes: &[u8],
     data_dir: Option<&Path>,
 ) -> Result<(Vec<super::ConfigIssue>, String), EditorError> {
+    commit_checked(path, bytes, data_dir, |_| Ok(()))
+}
+
+fn commit_checked(
+    path: &Path,
+    bytes: &[u8],
+    data_dir: Option<&Path>,
+    check: impl FnOnce(&LoadedConfig) -> Result<(), EditorError>,
+) -> Result<(Vec<super::ConfigIssue>, String), EditorError> {
     let bytes = bump_schema_version(bytes)?;
     let revision = revision_of(&bytes);
     let temp = TempFile::create(path, &bytes)?;
     let loaded = validate(temp.path(), path, data_dir)?;
+    check(&loaded)?;
     // 只有新内容通过完整校验才备份：避免把"写坏的尝试"覆盖掉最后一份好配置。
+    if loaded.config.version == super::SCHEMA_VERSION as u32 {
+        backup_migration(path, data_dir);
+    }
     backup_previous(path);
     temp.persist(path)?;
     Ok((loaded.issues, revision))
 }
 
-/// 把 `version = 1` 的字节升级为 2；其它情况原样返回。
+/// 结构化编辑共用文本保存的版本校验、写锁和配置校验。
+pub(super) fn edit_document(
+    path: &Path,
+    expected_revision: &str,
+    data_dir: Option<&Path>,
+    edit: impl FnOnce(&mut DocumentMut) -> Result<(), EditorError>,
+    check: impl FnOnce(&LoadedConfig) -> Result<(), EditorError>,
+) -> Result<SaveOutcome, EditorError> {
+    with_save_lock(|| {
+        let current = read_config_text(path)?;
+        if current.revision != expected_revision {
+            return Err(EditorError::Conflict {
+                current_revision: current.revision,
+            });
+        }
+        let mut doc = current.text.parse::<DocumentMut>().map_err(|error| {
+            let location = error
+                .span()
+                .map(|span| super::task_draft::line_col(&current.text, span.start));
+            EditorError::Parse {
+                path: path.to_path_buf(),
+                message: error.message().to_owned(),
+                line: location.map(|(line, _)| line),
+                col: location.map(|(_, col)| col),
+            }
+        })?;
+        edit(&mut doc)?;
+        let text = doc.to_string();
+        if text == current.text {
+            return Ok(SaveOutcome {
+                revision: current.revision,
+                changed: false,
+                issues: Vec::new(),
+            });
+        }
+        let (issues, revision) = commit_checked(path, text.as_bytes(), data_dir, check)?;
+        Ok(SaveOutcome {
+            revision,
+            changed: true,
+            issues,
+        })
+    })
+}
+
+pub fn save_night_settings(
+    path: &Path,
+    settings: &NightSettings,
+    expected_revision: &str,
+    data_dir: Option<&Path>,
+) -> Result<SaveOutcome, EditorError> {
+    edit_document(
+        path,
+        expected_revision,
+        data_dir,
+        |doc| {
+            let night = doc
+                .entry("night")
+                .or_insert(Item::Table(Table::new()))
+                .as_table_like_mut()
+                .ok_or_else(|| EditorError::Parse {
+                    path: path.to_path_buf(),
+                    message: "night 必须是一个配置表".to_owned(),
+                    line: None,
+                    col: None,
+                })?;
+            if night.get("enabled").and_then(Item::as_bool) != Some(settings.enabled) {
+                write_scalar(night, "enabled", Value::from(settings.enabled));
+            }
+            for (key, time) in [("start", &settings.start), ("end", &settings.end)] {
+                if night.get(key).and_then(Item::as_str) != Some(time.as_str()) {
+                    write_scalar(night, key, Value::from(time.as_str()));
+                }
+            }
+            Ok(())
+        },
+        |_| Ok(()),
+    )
+}
+
+/// 替换标量时保留已有的格式与行内注释。
+pub(super) fn write_scalar(table: &mut dyn TableLike, key: &str, mut value: Value) {
+    if let Some(item) = table.get_mut(key) {
+        if let Some(old) = item.as_value() {
+            *value.decor_mut() = old.decor().clone();
+        }
+        *item = Item::Value(value);
+    } else {
+        table.insert(key, Item::Value(value));
+    }
+}
+
+/// 把旧版本的字节升级为 3；其它情况原样返回。
 fn bump_schema_version(bytes: &[u8]) -> Result<Vec<u8>, EditorError> {
     let text = std::str::from_utf8(bytes).map_err(|error| EditorError::Parse {
         path: PathBuf::new(),
@@ -191,11 +304,68 @@ fn bump_schema_version(bytes: &[u8]) -> Result<Vec<u8>, EditorError> {
         line: None,
         col: None,
     })?;
-    if doc.get("version").and_then(|item| item.as_integer()) == Some(1) {
-        doc["version"] = toml_edit::value(super::SCHEMA_VERSION);
+    if migrate::legacy_version(&doc).is_some() {
+        let old = doc["version"].as_value_mut().expect("旧版本号是整数");
+        let mut next = toml_edit::Value::from(super::SCHEMA_VERSION);
+        *next.decor_mut() = old.decor().clone();
+        *old = next;
         return Ok(doc.to_string().into_bytes());
     }
     Ok(bytes.to_vec())
+}
+
+fn legacy_document(bytes: &[u8]) -> Option<i64> {
+    let doc = std::str::from_utf8(bytes).ok()?.parse().ok()?;
+    migrate::legacy_version(&doc)
+}
+
+fn backup_migration(path: &Path, data_dir: Option<&Path>) {
+    let previous = match fs::read(path) {
+        Ok(bytes) => bytes,
+        Err(error) => {
+            tracing::warn!(path = %path.display(), %error, "读取迁移备份源文件失败（继续保存）");
+            return;
+        }
+    };
+    let Some(from) = legacy_document(&previous) else {
+        return;
+    };
+    write_migration_backup(path, from, &previous);
+
+    // [app].data_dir 也可能随此次保存变化，应备份旧配置使用的状态。
+    let env = SystemEnv;
+    let local_appdata = env.var("LOCALAPPDATA").map(PathBuf::from);
+    let ctx = LoadContext {
+        config_path: path,
+        data_dir_override: data_dir,
+        local_appdata: local_appdata.as_deref(),
+        env: &env,
+    };
+    let state = match data_dir {
+        Some(dir) => crate::state_store::path_in(dir),
+        None => match load_bytes(&ctx, &previous) {
+            Ok(loaded) => crate::state_store::path_in(&loaded.data_dir),
+            Err(error) => {
+                tracing::warn!(config = %path.display(), %error, "无法定位迁移前的状态文件（继续保存）");
+                return;
+            }
+        },
+    };
+    match fs::read(&state) {
+        Ok(bytes) => write_migration_backup(&state, from, &bytes),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+        Err(error) => {
+            tracing::warn!(path = %state.display(), %error, "读取迁移备份源文件失败（继续保存）")
+        }
+    }
+}
+
+fn write_migration_backup(path: &Path, from: i64, bytes: &[u8]) {
+    let backup = migrate::backup_path(path, from);
+    let result = TempFile::create(&backup, bytes).and_then(|temp| temp.persist(&backup));
+    if let Err(error) = result {
+        tracing::warn!(path = %path.display(), backup = %backup.display(), %error, "迁移备份失败（继续保存）");
+    }
 }
 
 /// 覆盖保存前的备份路径：同目录 `<文件名>.bak`，只保留一份。
@@ -250,7 +420,7 @@ pub fn read_config_text(path: &Path) -> Result<ConfigText, EditorError> {
 /// 保存配置文本。
 ///
 /// - `expected_revision` 与磁盘当前 revision 不一致 → [`EditorError::Conflict`]，不写盘；
-/// - 内容与磁盘字节相同 → `changed = false`，不写盘；
+/// - v3 内容与磁盘字节相同 → `changed = false`，不写盘；
 /// - 结构错误 → [`EditorError::Parse`]，不写盘；
 /// - 成功 → 临时文件 `sync_all` 后 `rename` 原子替换，返回新 revision。
 ///
@@ -270,7 +440,7 @@ pub fn save_config_text(
         }
 
         let bytes = text.as_bytes();
-        if bytes == current.as_slice() {
+        if bytes == current.as_slice() && legacy_document(&current).is_none() {
             return Ok(SaveOutcome {
                 revision: current_revision,
                 changed: false,
@@ -335,11 +505,19 @@ fn validate(
     target: &Path,
     data_dir: Option<&Path>,
 ) -> Result<LoadedConfig, EditorError> {
-    let overrides = Overrides {
-        config: Some(temp),
-        data_dir,
+    let env = SystemEnv;
+    let local_appdata = env.var("LOCALAPPDATA").map(PathBuf::from);
+    let ctx = LoadContext {
+        config_path: target,
+        data_dir_override: data_dir,
+        local_appdata: local_appdata.as_deref(),
+        env: &env,
     };
-    match load(&overrides) {
+    let bytes = fs::read(temp).map_err(|error| EditorError::Write {
+        path: target.to_path_buf(),
+        message: format!("校验临时配置失败：{error}"),
+    })?;
+    match load_bytes(&ctx, &bytes) {
         Ok(loaded) => Ok(loaded),
         Err(LoadError::Invalid(error)) => {
             let mut message = error.message.clone();
@@ -432,7 +610,7 @@ impl Drop for TempFile {
 mod tests {
     use super::*;
 
-    const MINIMAL: &str = "version = 2\n";
+    const MINIMAL: &str = "version = 3\n";
 
     struct Fx {
         _tmp: tempfile::TempDir,
@@ -446,7 +624,7 @@ mod tests {
             let root = tmp.path().to_path_buf();
             let data_dir = root.join("data");
             fs::create_dir_all(&data_dir).expect("创建数据目录");
-            let path = root.join("Rook.toml");
+            let path = root.join("config.toml");
             fs::write(&path, source).expect("写配置文件");
             Self {
                 _tmp: tmp,
@@ -538,9 +716,9 @@ mod tests {
     #[test]
     fn structural_error_refuses_to_write() {
         let fx = Fx::new(MINIMAL);
-        // version=3 是结构错误（整份配置不可用）。
+        // version=4 是结构错误（整份配置不可用）。
         let error = fx
-            .save("version = 3\n", &fx.revision())
+            .save("version = 4\n", &fx.revision())
             .expect_err("应当失败");
         assert_eq!(error.stage(), "parse");
         assert_eq!(fx.read(), MINIMAL);
@@ -550,7 +728,7 @@ mod tests {
     #[test]
     fn task_level_issue_still_saves() {
         let fx = Fx::new(MINIMAL);
-        let draft = "version = 2\n\n[[tasks]]\nid = \"ghost\"\nname = \"幽灵任务\"\n\
+        let draft = "version = 3\n\n[[tasks]]\nid = \"ghost\"\nname = \"幽灵任务\"\n\
                      command = \"rook-no-such-command\"\n\
                      working_dir = \"D:/rook-no-such-dir\"\n";
         let outcome = fx
@@ -566,7 +744,7 @@ mod tests {
     #[test]
     fn save_replaces_file_atomically() {
         let fx = Fx::new(MINIMAL);
-        let draft = "version = 2\n\n[app]\nstart_minimized = false\n";
+        let draft = "version = 3\n\n[app]\nstart_minimized = false\n";
         let outcome = fx.save(draft, &fx.revision()).expect("保存成功");
         assert!(outcome.changed);
         assert_eq!(fx.read(), draft);
@@ -575,24 +753,108 @@ mod tests {
         assert!(fx.temp_leftovers().is_empty());
 
         // 新 revision 可以继续保存。
-        let next = "version = 2\n\n[app]\nstart_minimized = true\n";
+        let next = "version = 3\n\n[app]\nstart_minimized = true\n";
         let outcome = fx.save(next, &outcome.revision).expect("二次保存成功");
         assert!(outcome.changed);
         assert_eq!(fx.read(), next);
     }
 
     #[test]
-    fn save_upgrades_v1_to_v2_preserving_comments() {
+    fn save_upgrades_v1_to_current_schema_preserving_comments() {
         let fx = Fx::new("version = 1\n# 注释\n\n[app]\nconfirm_exit = true\n");
         let draft = "version = 1\n# 注释\n\n[app]\nconfirm_exit = false\n";
         let outcome = fx.save(draft, &fx.revision()).expect("保存成功");
         assert!(outcome.changed);
         let text = fx.read();
-        assert!(text.contains("version = 2"), "{text}");
+        assert!(text.contains("version = 3"), "{text}");
         assert!(text.contains("# 注释"), "{text}");
         assert!(text.contains("confirm_exit = false"), "{text}");
         // 返回 revision 必须与落盘字节一致，紧接着二次保存不误判冲突。
         assert_eq!(outcome.revision, fx.revision());
+    }
+
+    #[test]
+    fn first_v2_save_keeps_original_config_and_state_as_a_pair() {
+        let source = "# 原配置\nversion = 2   # 版本注释\n";
+        let fx = Fx::new(source);
+        let state = crate::state_store::path_in(&fx.data_dir);
+        fs::write(&state, r#"{"schema":1,"tasks":{}}"#).unwrap();
+        let state_before = fs::read(&state).unwrap();
+
+        let outcome = fx.save(source, &fx.revision()).unwrap();
+        assert!(outcome.changed);
+        assert_eq!(fx.read(), source.replace("= 2", "= 3"));
+        assert_eq!(
+            fs::read_to_string(fx.path.with_file_name("config.toml.v2.bak")).unwrap(),
+            source
+        );
+        assert_eq!(
+            fs::read(state.with_file_name("state.json.v2.bak")).unwrap(),
+            state_before
+        );
+        assert_eq!(fs::read_to_string(backup_path(&fx.path)).unwrap(), source);
+
+        fs::write(&state, b"new state").unwrap();
+        fx.save("version = 3\n# later\n", &outcome.revision)
+            .unwrap();
+        assert_eq!(
+            fs::read(state.with_file_name("state.json.v2.bak")).unwrap(),
+            state_before
+        );
+        assert_eq!(
+            fs::read_to_string(fx.path.with_file_name("config.toml.v2.bak")).unwrap(),
+            source
+        );
+    }
+
+    #[test]
+    fn v3_save_does_not_create_migration_backups() {
+        let fx = Fx::new(MINIMAL);
+        let state = crate::state_store::path_in(&fx.data_dir);
+        fs::write(&state, b"current state").unwrap();
+        fx.save("version = 3\n# edited\n", &fx.revision()).unwrap();
+        for path in [&fx.path, &state] {
+            assert!(!migrate::backup_path(path, 2).exists());
+            assert!(!migrate::backup_path(path, 3).exists());
+        }
+        assert!(backup_path(&fx.path).is_file());
+    }
+
+    #[test]
+    fn failed_migration_backup_does_not_block_save() {
+        let fx = Fx::new("version = 2\n");
+        let state = crate::state_store::path_in(&fx.data_dir);
+        fs::write(&state, b"state").unwrap();
+        fs::create_dir(migrate::backup_path(&state, 2)).unwrap();
+        fs::create_dir(migrate::backup_path(&fx.path, 2)).unwrap();
+        let outcome = fx.save(MINIMAL, &fx.revision()).unwrap();
+        assert!(outcome.changed);
+        assert_eq!(fx.read(), MINIMAL);
+        assert!(fx.temp_leftovers().is_empty());
+    }
+
+    #[test]
+    fn migration_backs_up_state_from_previous_configured_directory() {
+        let fx = Fx::new("version = 2\n[app]\ndata_dir = \"./data\"\n");
+        let previous = crate::state_store::path_in(&fx.data_dir);
+        fs::write(&previous, b"previous state").unwrap();
+        let next_dir = fx.path.with_file_name("next-data");
+        fs::create_dir(&next_dir).unwrap();
+        let next = crate::state_store::path_in(&next_dir);
+        fs::write(&next, b"next state").unwrap();
+
+        save_config_text(
+            &fx.path,
+            "version = 3\n[app]\ndata_dir = \"./next-data\"\n",
+            &fx.revision(),
+            None,
+        )
+        .unwrap();
+        assert_eq!(
+            fs::read(migrate::backup_path(&previous, 2)).unwrap(),
+            b"previous state"
+        );
+        assert!(!migrate::backup_path(&next, 2).exists());
     }
 
     #[test]
@@ -611,12 +873,12 @@ mod tests {
         let fx = Fx::new(MINIMAL);
         assert!(!backup_path(&fx.path).exists());
 
-        let first = "version = 2\n# first\n";
+        let first = "version = 3\n# first\n";
         let outcome = fx.save(first, &fx.revision()).expect("首次保存");
         let backup = backup_path(&fx.path);
         assert_eq!(fs::read_to_string(&backup).expect("读备份"), MINIMAL);
 
-        let second = "version = 2\n# second\n";
+        let second = "version = 3\n# second\n";
         fx.save(second, &outcome.revision).expect("二次保存");
         assert_eq!(fs::read_to_string(&backup).expect("读备份"), first);
         // 只保留一份，不产生 .bak.1 之类的额外文件。
@@ -632,7 +894,7 @@ mod tests {
     #[test]
     fn failed_save_leaves_bak_untouched() {
         let fx = Fx::new(MINIMAL);
-        let good = "version = 2\n# good\n";
+        let good = "version = 3\n# good\n";
         let outcome = fx.save(good, &fx.revision()).expect("先写一版好配置");
         let backup_before = fs::read_to_string(backup_path(&fx.path)).expect("读备份");
 

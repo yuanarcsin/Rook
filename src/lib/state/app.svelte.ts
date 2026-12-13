@@ -19,7 +19,7 @@ import {
   type TaskAction,
 } from "$lib/utils/task-utils";
 
-export type View = "console" | "logs" | "settings" | "task";
+export type View = "console" | "workflow" | "logs" | "settings" | "task";
 
 /** 外观主题：跟随系统 / 固定浅色 / 固定深色。只影响本机界面，不写入配置。 */
 export type ThemePref = "system" | "light" | "dark";
@@ -33,6 +33,7 @@ export type EditorState = {
   taskId: string;
   /** 每次打开都自增，用于让编辑器重建并重新读取草稿。 */
   session: number;
+  scriptPath?: string;
 };
 
 /** 页内通知条目：后端负载 + 本地状态（已读/到达时间/自增 key）。 */
@@ -56,6 +57,7 @@ let notificationSeq = 0;
 class AppStore {
   snapshot = $state<Snapshot | null>(null);
   loadError = $state<string | null>(null);
+  subscriptionError = $state("");
   /** 首次加载中（骨架屏）；重新加载用 busy。 */
   loading = $state(true);
   busy = $state(false);
@@ -63,7 +65,7 @@ class AppStore {
   /** 侧栏是否收起为图标轨（桌面壳层偏好，持久化到 localStorage）。 */
   sidebarCollapsed = $state(false);
   /** 外观主题偏好；实际生效值写进 <html data-theme>。 */
-  themePref = $state<ThemePref>("system");
+  themePref = $state<ThemePref>("light");
   /** 用户显式选择的侧栏偏好；窄窗自动收起不写它。 */
   private sidebarPreference = false;
   /** 当前收起是否由窄窗自动触发；放宽窗口时据此恢复偏好。 */
@@ -72,6 +74,7 @@ class AppStore {
   private systemTheme: MediaQueryList | null = null;
   /** 脚本页当前脚本；仅 view === "task" 时有效。 */
   activeTaskId = $state<string | null>(null);
+  workflowTaskId = $state<string | null>(null);
   editor = $state<EditorState>({ open: false, mode: "new", taskId: "", session: 0 });
   /** 插件导入弹窗。 */
   importOpen = $state(false);
@@ -81,10 +84,11 @@ class AppStore {
   logTaskId = $state<string | null>(null);
   /** 日志页当前分段：任务日志 / 应用事件。 */
   logSegment = $state<"task" | "event">("task");
+  logRunId = $state<string | null>(null);
   /** 每个任务当前进行中的动作；空表示空闲。 */
-  taskBusy = $state<Record<string, TaskAction | null>>({});
+  taskBusy = $state<Record<string, TaskAction | "job" | null>>(Object.create(null));
   /** 每个任务最近一次操作失败的信息。 */
-  taskErrors = $state<Record<string, string | null>>({});
+  taskErrors = $state<Record<string, string | null>>(Object.create(null));
   notifications = $state<NotificationItem[]>([]);
   notificationsOpen = $state(false);
   /** 面板关闭时新通知的轻提示，存 NotificationItem.key。 */
@@ -209,7 +213,15 @@ class AppStore {
 
   /** 从脚本页/通知跳到日志页并选中该脚本。 */
   openLogsFor(taskId: string) {
+    this.logSegment = "task";
     this.logTaskId = taskId;
+    this.logRunId = null;
+    this.setView("logs");
+  }
+
+  openRunEvents(runId: string) {
+    this.logRunId = runId;
+    this.logSegment = "event";
     this.setView("logs");
   }
 
@@ -220,6 +232,7 @@ class AppStore {
   }
 
   applySnapshot(next: Snapshot) {
+    if (this.snapshot && next.sequence < this.snapshot.sequence) return;
     this.snapshot = next;
     this.loadError = null;
     if (this.activeTaskId !== null && !next.tasks.some((task) => task.id === this.activeTaskId)) {
@@ -280,10 +293,11 @@ class AppStore {
       : [item, ...this.notifications].slice(0, MAX_NOTIFICATIONS);
   }
 
-  openNewTask() {
+  openNewTask(scriptPath?: string) {
     this.editor = {
       open: true,
       mode: "new",
+      scriptPath,
       taskId: "",
       session: this.editor.session + 1,
     };
@@ -314,12 +328,17 @@ class AppStore {
     this.configOpen = true;
   }
 
+  openWorkflow(taskId: string) {
+    this.workflowTaskId = taskId;
+    this.setView("workflow");
+  }
+
   closeConfig() {
     this.configOpen = false;
   }
 
   isTaskBusy(taskId: string): boolean {
-    return this.taskBusy[taskId] != null;
+    return Object.hasOwn(this.taskBusy, taskId) && this.taskBusy[taskId] != null;
   }
 
   /** 收到一条通知：入历史；面板关着时再补一条轻提示。 */
@@ -409,35 +428,35 @@ class AppStore {
   }
 
   /**
-   * 挂载时读取快照并订阅事件；返回清理函数。
+   * 先订阅再读取，避免首次读取期间丢失短脚本的退出事件。
    * 订阅失败不阻塞页面使用，只把原因写进 loadError。
    */
   async init(): Promise<() => void> {
     let unlisten: UnlistenFn | undefined;
     let unlistenNotifications: UnlistenFn | undefined;
-    let cancelled = false;
-
-    await this.load();
-    if (cancelled) {
-      return () => {};
-    }
+    const errors: string[] = [];
     try {
       unlisten = await onSnapshotChanged((next) => {
         this.applySnapshot(next);
       });
     } catch (error) {
-      this.loadError = "订阅配置变化失败：" + errorMessage(error);
+      errors.push("订阅配置变化失败：" + errorMessage(error));
     }
     try {
       unlistenNotifications = await onNotificationRaised((notification) => {
         this.pushNotification(notification);
       });
     } catch (error) {
-      this.loadError = "订阅通知失败：" + errorMessage(error);
+      errors.push("订阅通知失败：" + errorMessage(error));
     }
 
+    await this.load();
+    if (errors.length) this.subscriptionError = errors.join(" · ");
+    const fallback = !unlisten ? setInterval(() => {
+      if (!document.hidden && !this.loading) void this.load();
+    }, 3000) : undefined;
     return () => {
-      cancelled = true;
+      clearInterval(fallback);
       unlisten?.();
       unlistenNotifications?.();
     };
@@ -446,4 +465,3 @@ class AppStore {
 
 /** 全局单例；组件只读状态、调用方法，不直接改字段。 */
 export const app = new AppStore();
-

@@ -1,38 +1,26 @@
+<script module lang="ts">
+  export const mainNav = [
+    { view: "console", label: "控制台", icon: "console", shortcut: "1" },
+    { view: "workflow", label: "脚本编排", icon: "workflow", shortcut: "4" },
+    { view: "logs", label: "日志", icon: "logs", shortcut: "2" },
+    { view: "settings", label: "设置", icon: "settings", shortcut: "3" },
+  ] as const;
+</script>
+
 <script lang="ts">
-  // 侧栏：产品名 + 三个主页面 + 脚本工作区列表 + 全局状态/退出。
-  // 脚本列表与 DSH 的工作区列表同构：图标 + 名称 + 选中态，不放状态圆点。
+  // 侧栏：产品名、主导航、脚本列表与全局状态。
+  import type { Snippet } from "svelte";
   import { isMockMode } from "$lib/backend";
-  import { BRAND } from "$lib/brand";
   import { app } from "$lib/state/app.svelte";
-  import { displayStatus, displayStatusLabel } from "$lib/utils/task-utils";
+  import { displayStatus, displayStatusLabel, statusTone } from "$lib/utils/task-utils";
   import NotificationBell from "../notifications/NotificationBell.svelte";
   import Icon from "../ui/Icon.svelte";
 
-  let { onquit, quitting = false }: { onquit: () => void; quitting?: boolean } = $props();
-
-  const navItems = [
-    { view: "console", label: "控制台", icon: "console" },
-    { view: "logs", label: "日志", icon: "logs" },
-    { view: "settings", label: "设置", icon: "settings" },
-  ] as const;
+  let { onquit, quitting = false, workflowLibrary }: {
+    onquit: () => void; quitting?: boolean; workflowLibrary?: Snippet;
+  } = $props();
 
   let mock = isMockMode();
-  let attention = $derived(app.attentionTasks.length);
-  let running = $derived(app.runningCount);
-  let statusText = $derived(
-    app.snapshot === null
-      ? "正在连接…"
-      : app.tasks.length === 0
-        ? "还没有脚本"
-        : app.snapshot.configError
-          ? "配置需要处理"
-          : attention > 0
-            ? running + " 个运行中 · " + attention + " 个待处理"
-            : running > 0
-              ? running + " 个运行中"
-              : "全部已停止",
-  );
-
   function taskLabel(taskId: string): string {
     const task = app.tasks.find((entry) => entry.id === taskId);
     if (!task) return "";
@@ -41,18 +29,15 @@
 </script>
 
 <aside class="sidebar" id="app-sidebar">
-  <div class="brand">
-    <span class="brand-name">{BRAND.name}</span>
-    <span class="brand-sub">{BRAND.tagline}</span>
-  </div>
-
   <nav class="nav" aria-label="主导航">
-    {#each navItems as item, index (item.view)}
+    {#each mainNav as item (item.view)}
       <button
         type="button"
         class="nav-item"
         aria-current={app.view === item.view ? "page" : undefined}
-        title={item.label + "（Ctrl+" + (index + 1) + "）"}
+        aria-label={item.label}
+        title={item.label + "（Ctrl+" + item.shortcut + "）"}
+        aria-keyshortcuts={"Control+" + item.shortcut}
         onclick={() => app.setView(item.view)}
       >
         <span class="nav-icon"><Icon name={item.icon} size={18} /></span>
@@ -61,50 +46,52 @@
     {/each}
   </nav>
 
-  <div class="sidebar-section">
-    <div class="sidebar-section-head">
-      <span class="sidebar-section-title">脚本</span>
-      <button
-        type="button"
-        class="icon-btn tiny"
-        aria-label="新建脚本"
-        title="新建脚本"
-        onclick={() => app.openNewTask()}
-        disabled={app.snapshot === null || app.editor.open}
-      >
-        <Icon name="plus" size={15} />
-      </button>
-    </div>
-    <div class="script-list">
-      {#each app.tasks as task (task.id)}
+  {#if app.view === "workflow"}
+    {#if !app.sidebarCollapsed && workflowLibrary}
+      <div class="sidebar-section">
+        {@render workflowLibrary()}
+      </div>
+    {/if}
+  {:else if app.tasks.length}
+    <div class="sidebar-section">
+      <div class="sidebar-section-head">
+        <span class="sidebar-section-title">脚本</span>
         <button
           type="button"
-          class="script-item"
-          aria-current={app.view === "task" && app.activeTaskId === task.id ? "page" : undefined}
-          title={taskLabel(task.id)}
-          onclick={() => app.openTask(task.id)}
+          class="icon-btn tiny"
+          aria-label="新建脚本"
+          title="新建脚本 (Ctrl+N)"
+          onclick={() => app.openNewTask()}
+          disabled={app.snapshot === null || app.editor.open || !!app.snapshot.configError}
         >
-          <span class="nav-icon"><Icon name="terminal" size={16} /></span>
-          <span class="nav-label truncate">{task.name || task.id}</span>
+          <Icon name="plus" size={15} />
         </button>
-      {/each}
-      {#if app.tasks.length === 0}
-        <button type="button" class="script-empty" onclick={() => app.openImport()}>
-          导入第一个脚本
-        </button>
+      </div>
+      {#if !app.sidebarCollapsed}
+        <div class="script-list">
+          {#each app.tasks as task (task.id)}
+            <button
+              type="button"
+              class="script-item"
+              aria-current={app.view === "task" && app.activeTaskId === task.id ? "page" : undefined}
+              aria-label={taskLabel(task.id)}
+              title={taskLabel(task.id)}
+              onclick={() => app.openTask(task.id)}
+            >
+              <span class={"nav-icon beacon tone-" + statusTone(displayStatus(task))}><i></i></span>
+              <span class="nav-label truncate">{task.name || task.id}</span>
+            </button>
+          {/each}
+        </div>
       {/if}
     </div>
-  </div>
+  {/if}
 
-  <div class="sidebar-tools">
-    <NotificationBell />
-  </div>
-
+  {#if mock}
+    <span class="demo-tag" title="演示数据不会读写磁盘或启动脚本">演示数据</span>
+  {/if}
   <div class="sidebar-foot">
-    {#if mock}
-      <span class="demo-tag" title="浏览器演示数据：不会读写磁盘，也不会启动脚本">演示数据</span>
-    {/if}
-    <span class="status-line" title={statusText}>{statusText}</span>
+    <NotificationBell />
     <button
       type="button"
       class="quit-btn"

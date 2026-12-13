@@ -7,9 +7,9 @@
     <script>
       // 首屏前解析主题，避免先按系统主题画一帧再切到手动主题。
       (() => {
-        let pref = "system";
+        let pref = "light";
         try {
-          pref = localStorage.getItem("rook.theme") || "system";
+          pref = localStorage.getItem("rook.theme") || "light";
         } catch {
           /* localStorage 不可用时仍按系统主题。 */
         }

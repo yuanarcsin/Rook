@@ -120,10 +120,10 @@ export interface SupervisorView {
   consecutiveFailures: number;
   totalStarts: number;
   totalRestarts: number;
-  /** `PausedReason::as_str()`；未暂停时为 null。 */
-  pausedReason: PausedReason | null;
-  /** 最近一次观察到的监督状态（`SupervisorStatus::as_str()`）。 */
-  lastStatus: SupervisorStatus | null;
+  /** 未暂停时为 null；持久状态中未知原因原样返回。 */
+  pausedReason: string | null;
+  /** 最近一次观察到的监督状态；持久状态中未知取值原样返回。 */
+  lastStatus: string | null;
   /** 下次退避重试时刻，Unix epoch 毫秒；本里程碑只展示、不调度。 */
   nextRetryAt: number | null;
   needsHuman: NeedsHumanView;
@@ -134,7 +134,85 @@ export interface SupervisorView {
   restartPending: boolean;
 }
 
+export type TaskKind = "service" | "job";
+export type NightPolicy = "keep" | "light" | "defer";
+export type TriggerKind = "manual" | "window_enter" | "after_success" | "after_service_success";
+export type RunPhase = "queued" | "prechecking" | "executing" | "verifying" | "closed";
+export type RunMode = "normal" | "night_light";
+export type RunOutcome = "succeeded" | "failed" | "skipped" | "cancelled" | "interrupted" | "stopped";
+
+export interface TriggerView {
+  kind: TriggerKind;
+  task: string | null;
+  event: string | null;
+}
+
+export interface JobView {
+  precheck: string;
+  steps: string[];
+  verify: string;
+  phaseTimeoutMs: number;
+}
+
+export interface RunTriggerView {
+  kind: TriggerKind;
+  windowKey: string | null;
+  task: string | null;
+  event: string | null;
+  receiptId: string | null;
+  receiptAt: number | null;
+}
+
+export interface RunCloseView {
+  outcome: RunOutcome;
+  reason: string;
+  message: string | null;
+  failedAction: string | null;
+  exitCode: number | null;
+  closedAt: number;
+  code: string | null;
+  failureStage: string | null;
+}
+
+export type RunWaitingReason = "night_deferred" | "waiting_slot" | "waiting_ready" | "waiting_window" | "queued";
+
+export interface RunActionView {
+  phase: RunPhase;
+  action: string;
+  at: number;
+  outcome: RunOutcome;
+  summary: string | null;
+}
+
+export interface RunView {
+  runId: string;
+  attempt: number;
+  parentRunId: string | null;
+  trigger: RunTriggerView;
+  phase: RunPhase;
+  mode: RunMode;
+  currentAction: string | null;
+  stepsDone: string[];
+  actionResults: RunActionView[];
+  createdAt: number;
+  startedAt: number | null;
+  close: RunCloseView | null;
+  needsHuman: boolean;
+  waitingReason: RunWaitingReason | null;
+  resumeAt: number | null;
+  deadlineAt: number | null;
+  statusMessage: string | null;
+}
+
 export interface TaskSnapshot {
+  kind: TaskKind;
+  nightPolicy: NightPolicy;
+  trigger: TriggerView;
+  requiresReady: string | null;
+  waitingReady: boolean;
+  job: JobView | null;
+  run: RunView | null;
+  lastClose: RunCloseView | null;
   id: string;
   name: string;
   enabled: boolean;
@@ -142,6 +220,7 @@ export interface TaskSnapshot {
   args: string[];
   workingDir: string;
   autoStart: boolean;
+  restartMode: string;
   elevated: boolean;
   notify: boolean;
   /** 健康检查类型（`HealthType::as_str()`）。 */
@@ -175,6 +254,10 @@ export interface AllowedActions {
   start: boolean;
   stop: boolean;
   restart: boolean;
+  run: boolean;
+  runNow: boolean;
+  retry: boolean;
+  cancel: boolean;
 }
 
 /** 任务停止方式视图。 */
@@ -207,7 +290,41 @@ export interface ConfigWatchView {
   lastError: ConfigWatchErrorView | null;
 }
 
+export interface NightView {
+  enabled: boolean;
+  mode: "normal" | "night";
+  start: string;
+  end: string;
+  nextSwitchAt: number | null;
+  waitingJobs: number;
+}
+
+export type NightSettings = Pick<NightView, "enabled" | "start" | "end">;
+
+export interface WorkflowDraft {
+  triggerKind: TriggerKind;
+  triggerTask: string | null;
+  triggerEvent: string | null;
+  requiresReady: string | null;
+}
+
+export interface WorkflowCanvasNode {
+  x: number;
+  y: number;
+}
+
+export interface WorkflowCanvasDraft {
+  nodes: Record<string, WorkflowCanvasNode>;
+}
+
+export interface WorkflowCanvasUpdate {
+  taskId: string;
+  draft: WorkflowDraft;
+}
+
 export interface Snapshot {
+  /** 同一次后端运行中，按生成顺序拒绝迟到的快照。 */
+  sequence: number;
   appVersion: string;
   configPath: string;
   /**
@@ -227,6 +344,8 @@ export interface Snapshot {
   trayHintPending: boolean;
   /** 配置热重载监听状态。 */
   configWatch: ConfigWatchView;
+  night: NightView;
+  workflowCanvas: WorkflowCanvasDraft | null;
 }
 
 /** 通知级别：`high` 需要处理 / `medium` 需要人工处理（docs/05 §8）。 */
@@ -243,6 +362,8 @@ export type NotificationKind =
   | "start_failed"
   | "stop_timeout"
   | "config_error"
+  | "job_failed"
+  | "night_digest"
   /** 前端从快照的配置 warning 派生（后端不单独发事件），只进通知中心。 */
   | "config_warning";
 
@@ -260,7 +381,7 @@ export interface NotificationPayload {
   /** 任务级通知的任务 id；配置错误为 null。 */
   taskId: string | null;
   taskName: string | null;
-  /** 合并摘要覆盖的任务数；单条为 1。 */
+  /** 合并摘要包含的告警条数；单条为 1。 */
   count: number;
   /** 生成时刻，Unix epoch 毫秒。 */
   at: number;
@@ -383,6 +504,13 @@ export type ConfigTextError = IpcError;
  * 缺省字段由后端填文档默认值，枚举一律用字符串承载，非法取值由后端校验拒绝。
  */
 export interface TaskDraft {
+  kind: TaskKind;
+  nightPolicy: NightPolicy;
+  triggerKind: TriggerKind;
+  triggerTask: string | null;
+  triggerEvent: string | null;
+  requiresReady: string | null;
+  job: TaskDraftJob | null;
   /** 任务 id（必填，编辑时不可变；找不到现有任务则新建）。 */
   id: string;
   name: string;
@@ -403,6 +531,14 @@ export interface TaskDraft {
   stop: TaskDraftStop;
   logs: TaskDraftLogs;
   power: TaskDraftPower;
+}
+
+/** `[tasks.job]` */
+export interface TaskDraftJob {
+  precheck: string;
+  steps: string[];
+  verify: string;
+  phaseTimeoutMs: number;
 }
 
 /** `[tasks.health]` */
@@ -716,6 +852,22 @@ export async function restartTask(id: string): Promise<TaskCommandResult> {
 }
 
 /** 读取任务日志尾部。只读：目录与文件名由后端白名单解析。 */
+export async function runTask(id: string, operationId?: string): Promise<RunView> {
+  return (await getTransport()).runTask(id, operationId);
+}
+
+export async function runTaskNow(runId: string): Promise<RunView> {
+  return (await getTransport()).runTaskNow(runId);
+}
+
+export async function retryRun(runId: string): Promise<RunView> {
+  return (await getTransport()).retryRun(runId);
+}
+
+export async function cancelRun(runId: string): Promise<RunView> {
+  return (await getTransport()).cancelRun(runId);
+}
+
 export async function readTaskLog(
   taskId: string,
   query: TaskLogQuery = {},
@@ -741,14 +893,47 @@ export async function saveConfigText(
   return (await getTransport()).saveConfigText(text, expectedRevision);
 }
 
+export async function saveNightSettings(
+  settings: NightSettings,
+  expectedRevision: string,
+): Promise<SaveConfigTextResult> {
+  return (await getTransport()).saveNightSettings(settings, expectedRevision);
+}
+
+export async function saveWorkflow(
+  taskId: string,
+  draft: WorkflowDraft,
+  expectedRevision: string,
+): Promise<SaveConfigTextResult> {
+  return (await getTransport()).saveWorkflow(taskId, draft, expectedRevision);
+}
+
+export async function saveWorkflowCanvas(
+  canvas: WorkflowCanvasDraft,
+  updates: WorkflowCanvasUpdate[],
+  expectedRevision: string,
+): Promise<SaveConfigTextResult> {
+  return (await getTransport()).saveWorkflowCanvas(canvas, updates, expectedRevision);
+}
+
 /** 用配置文件旁的 .bak 覆盖当前配置；坏文件另存为 .bak.bad。 */
 export async function restoreConfigBackup(): Promise<SaveConfigTextResult> {
   return (await getTransport()).restoreConfigBackup();
 }
 
+/** 系统文件选择器，仅返回用户确认的文件路径。 */
+export async function pickScriptFile(): Promise<string | null> {
+  return (await getTransport()).pickScriptFile();
+}
+
 /** 新建任务表单的默认值（来自 Rust 侧 TaskDraft::default()）。 */
 export async function getTaskDefaults(): Promise<TaskDraft> {
   return (await getTransport()).getTaskDefaults();
+}
+
+/** 新建一次性任务的默认动作与夜间策略。 */
+export async function getJobDefaults(): Promise<TaskDraft> {
+  return (await getTransport()).getJobDefaults();
 }
 
 /** 读取某个任务的结构化草稿（只读）。 */
@@ -760,8 +945,9 @@ export async function getTaskDraft(taskId: string): Promise<TaskDraft> {
 export async function saveTaskDraft(
   draft: TaskDraft,
   expectedRevision: string,
+  scriptPath?: string,
 ): Promise<TaskDraftResult> {
-  return (await getTransport()).saveTaskDraft(draft, expectedRevision);
+  return (await getTransport()).saveTaskDraft(draft, expectedRevision, scriptPath);
 }
 
 /** 删除某个任务；冲突检测与 saveTaskDraft 相同。 */

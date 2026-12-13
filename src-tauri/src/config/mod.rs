@@ -24,6 +24,7 @@ mod model;
 mod paths;
 pub mod plugin;
 mod raw;
+mod relations;
 mod reorder;
 pub mod schedule_edit;
 mod task_draft;
@@ -39,7 +40,8 @@ use std::io;
 use std::path::{Path, PathBuf};
 
 pub use editor::{
-    ConfigText, EditorError, SaveOutcome, read_config_text, revision_of, save_config_text,
+    ConfigText, EditorError, NightSettings, SaveOutcome, read_config_text, revision_of,
+    save_config_text, save_night_settings,
 };
 pub use error::{ConfigError, ConfigIssue, LoadError, Severity};
 pub use expand::{EnvVars, MapEnv, SystemEnv};
@@ -48,14 +50,16 @@ pub use paths::{
     APP_DIR_NAME, INSTALLED_CONFIG_FILE, PORTABLE_CONFIG_FILE, resolve_config_path,
     resolve_data_dir,
 };
+pub use relations::RelationIndex;
 pub use reorder::{ReorderError, reorder_tasks};
 pub use schedule_edit::{
     SaveScheduleOutcome, ScheduleDraft, ScheduleEditError, ScheduleWindowDraft, config_revision,
     save_schedule,
 };
 pub use task_draft::{
-    DraftError, TaskDraft, TaskDraftHealth, TaskDraftLogs, TaskDraftPower, TaskDraftRestart,
-    TaskDraftStop, delete_task, get_task_draft, save_task_draft,
+    DraftError, TaskDraft, TaskDraftHealth, TaskDraftJob, TaskDraftLogs, TaskDraftPower,
+    TaskDraftRestart, TaskDraftStop, WorkflowCanvasUpdate, WorkflowDraft, delete_task,
+    get_task_draft, save_task_draft, save_workflow, save_workflow_canvas,
 };
 pub use template::{DEFAULT_CONFIG_TEMPLATE, default_config_template, write_default_config};
 pub use watch::{
@@ -89,6 +93,7 @@ pub struct Overrides<'a> {
 #[derive(Debug, Clone, PartialEq)]
 pub struct LoadedConfig {
     pub config: Config,
+    pub relations: RelationIndex,
     pub issues: Vec<ConfigIssue>,
     /// 实际使用的配置文件绝对/相对路径（供 `CAMPUS_SENTRY_CONFIG` 注入）。
     pub config_path: PathBuf,
@@ -167,37 +172,13 @@ pub fn load_bytes(ctx: &LoadContext<'_>, bytes: &[u8]) -> Result<LoadedConfig, L
         )
     })?;
 
-    let raw: RawConfig = toml::from_str(text)
+    let mut raw: RawConfig = toml::from_str(text)
         .map_err(|error| LoadError::Invalid(validate::describe_toml_error(path, text, &error)))?;
 
-    // C5：v1 → v2 内存迁移。v2 与 v1 字段相同、仅版本号不同，迁移只改 version；
-    // 原始文件不被改写，下次通过编辑器保存时才落成 v2。迁移前备份 `<config>.v1.bak`。
-    let raw = if raw.version == Some(1) {
-        migrate::backup_before_migrate(path, 1);
-        let value: toml::Value = toml::from_str(text).map_err(|error| {
-            LoadError::Invalid(validate::describe_toml_error(path, text, &error))
-        })?;
-        let migrated = migrate::migrate_value(value, 1).map_err(|message| {
-            LoadError::Invalid(ConfigError {
-                file: path.to_path_buf(),
-                line: 1,
-                col: 1,
-                path: "version".to_owned(),
-                message,
-            })
-        })?;
-        migrated.try_into().map_err(|error: toml::de::Error| {
-            LoadError::Invalid(ConfigError {
-                file: path.to_path_buf(),
-                line: 1,
-                col: 1,
-                path: "version".to_owned(),
-                message: format!("迁移后的配置无法解析：{error}"),
-            })
-        })?
-    } else {
-        raw
-    };
+    // 加载只迁移版本号，保留原始字节及字段位置。
+    if let Some(from @ (1 | 2)) = raw.version {
+        raw.version = migrate::target_version(from);
+    }
 
     let config_dir = path
         .parent()
@@ -215,6 +196,7 @@ pub fn load_bytes(ctx: &LoadContext<'_>, bytes: &[u8]) -> Result<LoadedConfig, L
     let (tasks, task_issues) =
         validator.tasks(&raw, &data_dir, document.supervisor.resume_grace_ms)?;
     issues.extend(task_issues);
+    let relations = validator.relations(&tasks, &mut issues);
 
     Ok(LoadedConfig {
         config: Config {
@@ -224,9 +206,12 @@ pub fn load_bytes(ctx: &LoadContext<'_>, bytes: &[u8]) -> Result<LoadedConfig, L
             autostart: document.autostart,
             notifications: document.notifications,
             logs: document.logs,
+            night: document.night,
+            workflow_canvas: document.workflow_canvas,
             tasks,
         },
         issues,
+        relations,
         config_path: path.to_path_buf(),
         data_dir,
         revision,

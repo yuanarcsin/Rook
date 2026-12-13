@@ -378,7 +378,12 @@ pub fn cleanup_expired_archives(dir: &Path, retention_days: u32) -> io::Result<u
         ))
         .unwrap_or(UNIX_EPOCH);
     let mut removed = 0usize;
-    for (_, path, modified) in collect_archives(dir)? {
+    let archives = match collect_archives(dir) {
+        // 新建但尚未运行的任务没有日志目录，这是正常的空状态。
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(0),
+        result => result?,
+    };
+    for (_, path, modified) in archives {
         if modified.is_some_and(|modified| modified < cutoff) && remove_archive(&path) {
             removed += 1;
         }

@@ -10,14 +10,19 @@ use std::path::Path;
 use serde::Serialize;
 
 use crate::config::{
-    ConfigError, ConfigIssue, ConfigWatchView, LoadError, LoadedConfig, TaskConfig,
+    ConfigError, ConfigIssue, ConfigWatchView, LoadError, LoadedConfig, NightConfig, TaskConfig,
+    WorkflowCanvasDraft,
 };
+use crate::job::state::{Outcome, Phase, RunMode, RunRecord, TriggerSource, WaitingReason};
+use crate::night::DayMode;
 use crate::state_store::TaskState;
 
 /// 一次配置加载的完整只读视图。
 #[derive(Debug, Clone, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Snapshot {
+    /// 本次应用会话中的生成顺序。命令回包和运行事件可能逆序抵达，接收方忽略较小的值。
+    pub sequence: u64,
     /// 应用版本（`CARGO_PKG_VERSION`）。
     pub app_version: String,
     /// 实际使用的配置文件路径。
@@ -41,6 +46,38 @@ pub struct Snapshot {
     pub tray_hint_pending: bool,
     /// 配置热重载监听状态（只读；由 Engine 在 refresh 时填入）。
     pub config_watch: ConfigWatchView,
+    pub night: NightView,
+    pub workflow_canvas: Option<WorkflowCanvasDraft>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct NightView {
+    pub enabled: bool,
+    pub mode: String,
+    pub start: String,
+    pub end: String,
+    pub next_switch_at: Option<i64>,
+    pub waiting_jobs: u32,
+}
+
+impl NightView {
+    pub fn from_config(config: &NightConfig) -> Self {
+        Self {
+            enabled: config.enabled,
+            mode: DayMode::Normal.as_str().to_owned(),
+            start: crate::schedule::format_time(config.start),
+            end: crate::schedule::format_time(config.end),
+            next_switch_at: None,
+            waiting_jobs: 0,
+        }
+    }
+}
+
+impl Default for NightView {
+    fn default() -> Self {
+        Self::from_config(&NightConfig::default())
+    }
 }
 
 /// 结构错误视图。
@@ -166,6 +203,14 @@ impl ScheduleView {
 #[derive(Debug, Clone, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct TaskSnapshot {
+    pub kind: String,
+    pub night_policy: String,
+    pub trigger: TriggerView,
+    pub requires_ready: Option<String>,
+    pub waiting_ready: bool,
+    pub job: Option<JobView>,
+    pub run: Option<RunView>,
+    pub last_close: Option<RunCloseView>,
     pub id: String,
     pub name: String,
     pub enabled: bool,
@@ -173,6 +218,7 @@ pub struct TaskSnapshot {
     pub args: Vec<String>,
     pub working_dir: String,
     pub auto_start: bool,
+    pub restart_mode: String,
     pub elevated: bool,
     pub notify: bool,
     /// `"http"` / `"heartbeat"` / `"process"`。
@@ -204,17 +250,188 @@ pub struct TaskSnapshot {
     pub allowed_actions: AllowedActions,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TriggerView {
+    pub kind: String,
+    pub task: Option<String>,
+    pub event: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct JobView {
+    pub precheck: String,
+    pub steps: Vec<String>,
+    pub verify: String,
+    pub phase_timeout_ms: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RunTriggerView {
+    pub kind: &'static str,
+    pub window_key: Option<String>,
+    pub task: Option<String>,
+    pub event: Option<String>,
+    pub receipt_id: Option<String>,
+    pub receipt_at: Option<i64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RunCloseView {
+    pub outcome: Outcome,
+    pub reason: String,
+    pub message: Option<String>,
+    pub failed_action: Option<String>,
+    pub exit_code: Option<u32>,
+    pub closed_at: i64,
+    pub code: Option<String>,
+    pub failure_stage: Option<String>,
+}
+
+impl RunCloseView {
+    pub fn capture(close: &crate::job::state::RunClose) -> Self {
+        Self {
+            outcome: close.outcome,
+            reason: close.reason.clone(),
+            message: close.message.clone(),
+            failed_action: close.failed_action.clone(),
+            exit_code: close.exit_code,
+            closed_at: epoch_millis_of(close.at),
+            code: close.code.clone(),
+            failure_stage: close.failure_stage.clone(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RunActionView {
+    pub phase: Phase,
+    pub action: String,
+    pub at: i64,
+    pub outcome: Outcome,
+    pub summary: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RunView {
+    pub run_id: String,
+    pub attempt: u32,
+    pub parent_run_id: Option<String>,
+    pub trigger: RunTriggerView,
+    pub phase: Phase,
+    pub mode: RunMode,
+    pub current_action: Option<String>,
+    pub steps_done: Vec<String>,
+    pub action_results: Vec<RunActionView>,
+    pub created_at: i64,
+    pub started_at: Option<i64>,
+    pub close: Option<RunCloseView>,
+    pub needs_human: bool,
+    pub waiting_reason: Option<WaitingReason>,
+    pub resume_at: Option<i64>,
+    pub deadline_at: Option<i64>,
+    pub status_message: Option<String>,
+}
+
+impl RunView {
+    pub fn capture(run: &RunRecord, needs_human: bool) -> Self {
+        let (window_key, task, receipt) = match &run.trigger {
+            TriggerSource::WindowEnter { window_key } => (Some(window_key.clone()), None, None),
+            TriggerSource::AfterServiceSuccess {
+                task_id,
+                receipt,
+                window_key,
+                ..
+            } => (window_key.clone(), Some(task_id.clone()), Some(receipt)),
+            _ => (None, None, None),
+        };
+        Self {
+            run_id: run.run_id.clone(),
+            attempt: run.attempt,
+            parent_run_id: run.parent_run_id.clone(),
+            trigger: RunTriggerView {
+                kind: run.trigger.as_str(),
+                window_key,
+                task,
+                event: receipt.map(|receipt| receipt.event.clone()),
+                receipt_id: receipt.map(|receipt| receipt.id.clone()),
+                receipt_at: receipt.map(|receipt| epoch_millis_of(receipt.at)),
+            },
+            phase: run.phase,
+            mode: run.mode,
+            current_action: run.current_action.clone(),
+            steps_done: run.steps_done.clone(),
+            action_results: run
+                .action_results
+                .iter()
+                .map(|result| RunActionView {
+                    phase: result.phase,
+                    action: result.action.clone(),
+                    at: epoch_millis_of(result.at),
+                    outcome: result.outcome,
+                    summary: result.summary.clone(),
+                })
+                .collect(),
+            created_at: epoch_millis_of(run.created_at),
+            started_at: run.started_at.map(epoch_millis_of),
+            close: run.close.as_ref().map(RunCloseView::capture),
+            needs_human,
+            waiting_reason: (run.phase == Phase::Queued)
+                .then_some(run.waiting_reason.unwrap_or(WaitingReason::Queued)),
+            resume_at: run
+                .resume_at
+                .filter(|_| run.phase == Phase::Queued)
+                .map(epoch_millis_of),
+            deadline_at: run
+                .deadline_at
+                .filter(|_| run.phase == Phase::Queued)
+                .map(epoch_millis_of),
+            status_message: None,
+        }
+    }
+}
+
+pub fn job_display_status(
+    valid: bool,
+    enabled: bool,
+    active: Option<Phase>,
+    outcome: Option<Outcome>,
+) -> &'static str {
+    if !valid {
+        "invalid"
+    } else if active == Some(Phase::Queued) {
+        "waiting"
+    } else if active.is_some() {
+        "running"
+    } else if matches!(outcome, Some(Outcome::Failed | Outcome::Interrupted)) {
+        "failed"
+    } else if !enabled {
+        "disabled"
+    } else {
+        "stopped"
+    }
+}
+
 /// 任务可执行动作（A3）。
 ///
-/// 序列化为 `{ "start": bool, "stop": bool, "restart": bool }`；语义与
+/// 常驻任务的启停动作与
 /// [`crate::runtime::coordinator::manual_start_allowed`] /
-/// [`crate::runtime::coordinator::manual_restart_allowed`] 以及运行状态机一致。
+/// [`crate::runtime::coordinator::manual_restart_allowed`] 一致；一次性任务提供运行、重试和取消。
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AllowedActions {
     pub start: bool,
     pub stop: bool,
     pub restart: bool,
+    pub run: bool,
+    pub run_now: bool,
+    pub retry: bool,
+    pub cancel: bool,
 }
 
 /// 展示状态（纯函数，可单测）；顺序即优先级。
@@ -272,6 +489,7 @@ pub fn compute_allowed_actions(
         start: valid && enabled && runtime == Some("stopped"),
         stop: valid && matches!(runtime, Some("running" | "stopping")),
         restart: valid && enabled && matches!(runtime, Some("stopped" | "running")),
+        ..AllowedActions::default()
     }
 }
 
@@ -476,6 +694,23 @@ impl Snapshot {
         let tasks = ordered
             .into_iter()
             .map(|task| TaskSnapshot {
+                kind: task.kind.as_str().to_owned(),
+                night_policy: task.night_policy.as_str().to_owned(),
+                trigger: TriggerView {
+                    kind: task.trigger.kind.as_str().to_owned(),
+                    task: task.trigger.task.clone(),
+                    event: task.trigger.event.clone(),
+                },
+                requires_ready: task.requires_ready.clone(),
+                waiting_ready: false,
+                job: task.job.as_ref().map(|job| JobView {
+                    precheck: job.precheck.clone(),
+                    steps: job.steps.clone(),
+                    verify: job.verify.clone(),
+                    phase_timeout_ms: job.phase_timeout_ms,
+                }),
+                run: None,
+                last_close: None,
                 id: task.id.clone(),
                 name: task.name.clone(),
                 enabled: task.enabled,
@@ -483,6 +718,7 @@ impl Snapshot {
                 args: task.args.clone(),
                 working_dir: task.working_dir.to_string_lossy().into_owned(),
                 auto_start: task.auto_start,
+                restart_mode: task.restart.mode.as_str().to_owned(),
                 elevated: task.elevated,
                 notify: task.notify,
                 health_type: task.health.kind.as_str().to_owned(),
@@ -528,6 +764,7 @@ impl Snapshot {
             .collect();
 
         Self {
+            sequence: 0,
             app_version: env!("CARGO_PKG_VERSION").to_owned(),
             config_path: loaded.config_path.to_string_lossy().into_owned(),
             config_revision: loaded.revision.clone(),
@@ -538,6 +775,8 @@ impl Snapshot {
             confirm_exit: loaded.config.app.confirm_exit,
             tray_hint_pending: false,
             config_watch: ConfigWatchView::default(),
+            night: NightView::from_config(&loaded.config.night),
+            workflow_canvas: loaded.config.workflow_canvas.clone(),
         }
     }
 
@@ -570,6 +809,7 @@ impl Snapshot {
         };
 
         Self {
+            sequence: 0,
             app_version: env!("CARGO_PKG_VERSION").to_owned(),
             config_path: file.clone(),
             // 配置不可用：没有可信的 revision，保存命令应先让用户读文本。
@@ -588,6 +828,8 @@ impl Snapshot {
             confirm_exit: true,
             tray_hint_pending: false,
             config_watch: ConfigWatchView::default(),
+            night: NightView::default(),
+            workflow_canvas: None,
         }
     }
 }
@@ -948,7 +1190,7 @@ auto_start = false
     #[test]
     fn structural_error_becomes_error_snapshot() {
         let fx = Fx::new();
-        let error = fx.load("version = 3\n").expect_err("不支持的版本应被拒绝");
+        let error = fx.load("version = 4\n").expect_err("不支持的版本应被拒绝");
         assert!(error.structural().is_some());
 
         let data_dir = fx.root.join("data");
@@ -1360,7 +1602,8 @@ mod action_rules_tests {
             AllowedActions {
                 start: true,
                 stop: false,
-                restart: true
+                restart: true,
+                ..AllowedActions::default()
             }
         );
 
@@ -1370,7 +1613,8 @@ mod action_rules_tests {
             AllowedActions {
                 start: false,
                 stop: true,
-                restart: true
+                restart: true,
+                ..AllowedActions::default()
             }
         );
 
@@ -1381,7 +1625,8 @@ mod action_rules_tests {
             AllowedActions {
                 start: false,
                 stop: false,
-                restart: false
+                restart: false,
+                ..AllowedActions::default()
             }
         );
         let stopping = compute_allowed_actions(true, true, Some("stopping"));
@@ -1390,7 +1635,8 @@ mod action_rules_tests {
             AllowedActions {
                 start: false,
                 stop: true,
-                restart: false
+                restart: false,
+                ..AllowedActions::default()
             }
         );
     }

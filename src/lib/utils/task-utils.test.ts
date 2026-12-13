@@ -10,11 +10,38 @@ import {
   formatBytes,
   highlightText,
   needsAttention,
+  newOperationId,
+  nightStatusText,
   PAUSED_REASON_LABEL,
   pausedReasonLabel,
   statusTone,
   summarizeTasks,
+  waitingText,
 } from "$lib/utils/task-utils";
+
+describe("一次性任务等待和昼夜状态", () => {
+  const night = { enabled: true, mode: "night" as const, start: "23:00", end: "07:00", nextSwitchAt: new Date(2026, 10, 25, 7).getTime(), waitingJobs: 2 };
+  const now = new Date(2026, 10, 25, 6).getTime();
+
+  it("夜间延期显示重新检查的本地时间", () => {
+    expect(waitingText({ waitingReason: "night_deferred", resumeAt: night.nextSwitchAt }, now))
+      .toBe("夜间延期，今天 07:00 重新检查");
+  });
+
+  it("就绪、入窗和名额等待使用各自的原因", () => {
+    expect(waitingText({ waitingReason: "waiting_ready", resumeAt: null })).toBe("等待所需服务就绪");
+    expect(waitingText({ waitingReason: "waiting_window", resumeAt: null })).toBe("等待任务运行时段");
+    expect(waitingText({ waitingReason: "waiting_slot", resumeAt: null })).toBe("等待执行名额");
+    expect(waitingText({ waitingReason: null, resumeAt: null })).toBeNull();
+  });
+
+  it("夜间、日间和关闭时显示对应模式及等待数", () => {
+    expect(nightStatusText(night, now)).toBe("夜间轻量模式 · 今天 07:00 切换 · 2 项任务等待中");
+    expect(nightStatusText({ ...night, mode: "normal" }, now)).toMatch(/^日间模式 ·/);
+    expect(nightStatusText({ ...night, enabled: false, mode: "normal", nextSwitchAt: null, waitingJobs: 0 }, now))
+      .toBe("日间模式（夜间轻量模式已关闭） · 0 项任务等待中");
+  });
+});
 
 /**
  * 构造测试用快照；只暴露本文件关心的字段，其余取默认值。
@@ -43,6 +70,14 @@ function makeTask(options: {
     allowedActions,
   } = options;
   const task = {
+    kind: "service" as const,
+    nightPolicy: "keep" as const,
+    trigger: { kind: "manual" as const, task: null, event: null },
+    requiresReady: null,
+    waitingReady: false,
+    job: null,
+    run: null,
+    lastClose: null,
     id: "task-1",
     name: "示例任务",
     enabled,
@@ -50,6 +85,7 @@ function makeTask(options: {
     args: ["main.py"],
     workingDir: "C:/demo",
     autoStart: true,
+    restartMode: "on-failure",
     elevated: false,
     notify: true,
     healthType: "process",
@@ -170,7 +206,7 @@ describe("canRun", () => {
     // 后端说全禁用：即使 status=stopped 且 enabled，也不得自行放行。
     const denied = makeTask({
       status: "stopped",
-      allowedActions: { start: false, stop: false, restart: false },
+      allowedActions: { run: false, runNow: false, retry: false, cancel: false, start: false, stop: false, restart: false },
     });
     expect(canRun(denied, "start")).toBe(false);
     expect(canRun(denied, "restart")).toBe(false);
@@ -179,7 +215,7 @@ describe("canRun", () => {
     // 后端放行：即使本地推导会拒绝（stopped 不可 stop），也照用后端值。
     const allowed = makeTask({
       status: "stopped",
-      allowedActions: { start: true, stop: true, restart: true },
+      allowedActions: { run: false, runNow: false, retry: false, cancel: false, start: true, stop: true, restart: true },
     });
     expect(canRun(allowed, "start")).toBe(true);
     expect(canRun(allowed, "stop")).toBe(true);
@@ -442,5 +478,19 @@ describe("countMatches", () => {
     expect(countMatches(["aaaa"], "aa")).toBe(2);
     expect(countMatches(["anything"], "  ")).toBe(0);
     expect(countMatches([], "x")).toBe(0);
+  });
+});
+
+describe("newOperationId", () => {
+  it("produces an id accepted by the backend format (8..64 ascii)", () => {
+    const id = newOperationId();
+    expect(id.length).toBeGreaterThanOrEqual(8);
+    expect(id.length).toBeLessThanOrEqual(64);
+    expect(/^[A-Za-z0-9_-]+$/.test(id)).toBe(true);
+  });
+
+  it("never repeats the same value", () => {
+    const ids = new Set(Array.from({ length: 50 }, () => newOperationId()));
+    expect(ids.size).toBe(50);
   });
 });

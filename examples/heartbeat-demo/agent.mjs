@@ -5,7 +5,7 @@
 //   2. 把心跳写到 CAMPUS_SENTRY_HEARTBEAT 指向的文件里。
 //
 // 心跳协议见 README「健康探测」一节：
-//   - 一行 JSON；instance/seq/ts 用于确认「确实在写新内容」；
+//   - 一行 JSON；instance 标识当前实例，递增的 seq 让每次心跳内容不同，ts 记录时间；
 //   - status 用 ok/degraded/blocked/login_required 表达业务状态；
 //   - 原子替换（tmp + rename），避免核心读到半截 JSON。
 //

@@ -11,8 +11,10 @@ export interface EventRecord {
   time: string;
   /** `record.event`，退回 `record.level`，都没有时为 `—`。 */
   event: string;
+  level: string;
   /** `fields.task`；缺失时为 null。 */
   task: string | null;
+  runId: string | null;
   message: string;
   /** 拼好的 `task=… reason=… code=…`。 */
   extra: string;
@@ -21,6 +23,9 @@ export interface EventRecord {
 export interface EventFilterOptions {
   /** null 表示全部任务。 */
   taskId: string | null;
+  /** UI 展示脚本名，JSONL 中只记录任务 ID。 */
+  taskNames?: ReadonlyMap<string, string>;
+  runId?: string | null;
   transitionsOnly: boolean;
   search: string;
 }
@@ -38,7 +43,7 @@ const STATE_EVENTS = new Set([
 ]);
 
 /** 监督状态相关事件（前缀匹配，如 `restart.backoff`、`health.degraded`）。 */
-const STATE_EVENT_PREFIXES = ["restart.", "health."];
+const STATE_EVENT_PREFIXES = ["restart.", "health.", "run.", "night."];
 
 function pad(value: number): string {
   return String(value).padStart(2, "0");
@@ -83,7 +88,7 @@ export function parseEventLine(raw: string): EventRecord | null {
       ? (record.fields as Record<string, unknown>)
       : {};
   const parts: string[] = [];
-  for (const key of ["task", "reason", "code"]) {
+  for (const key of ["task", "run", "attempt", "phase", "action", "reason", "code"]) {
     const text = optionalString(fields[key]);
     if (text !== null) {
       parts.push(`${key}=${text}`);
@@ -91,6 +96,7 @@ export function parseEventLine(raw: string): EventRecord | null {
   }
   return {
     time: formatTime(record.ts),
+    level: typeof record.level === "string" ? record.level.toLowerCase() : "",
     event:
       typeof record.event === "string"
         ? record.event
@@ -98,6 +104,7 @@ export function parseEventLine(raw: string): EventRecord | null {
           ? record.level
           : "—",
     task: optionalString(fields.task),
+    runId: optionalString(fields.run),
     message: typeof record.message === "string" ? record.message : "",
     extra: parts.join(" "),
   };
@@ -111,17 +118,16 @@ export function isStateTransition(event: string): boolean {
   );
 }
 
-/** 按任务、状态迁移、搜索（原始行大小写不敏感）组合过滤。 */
+/** 按任务、状态迁移、搜索（原始行或显示名称，大小写不敏感）组合过滤。 */
 export function filterEventLines(
   lines: string[],
   options: EventFilterOptions,
 ): string[] {
   const needle = options.search.trim().toLowerCase();
   return lines.filter((raw) => {
-    if (needle.length > 0 && !raw.toLowerCase().includes(needle)) {
-      return false;
-    }
-    if (options.taskId === null && !options.transitionsOnly) {
+    const rawHit = !needle || raw.toLowerCase().includes(needle);
+    if (!rawHit && !options.taskNames) return false;
+    if (rawHit && options.taskId === null && !options.runId && !options.transitionsOnly) {
       return true;
     }
     const record = parseEventLine(raw);
@@ -129,7 +135,13 @@ export function filterEventLines(
     if (record === null) {
       return false;
     }
+    if (!rawHit && !(record.task && options.taskNames?.get(record.task)?.toLowerCase().includes(needle))) {
+      return false;
+    }
     if (options.taskId !== null && record.task !== options.taskId) {
+      return false;
+    }
+    if (options.runId && record.runId !== options.runId) {
       return false;
     }
     if (options.transitionsOnly && !isStateTransition(record.event)) {

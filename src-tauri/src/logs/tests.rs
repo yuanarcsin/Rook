@@ -304,6 +304,14 @@ fn default_task_retention_is_seven_days() {
 }
 
 #[test]
+fn cleanup_does_not_require_a_first_run() {
+    let tmp = tempfile::tempdir().unwrap();
+    let missing = tmp.path().join("not-yet-started");
+    assert_eq!(super::cleanup_expired_archives(&missing, 7).unwrap(), 0);
+    assert!(!missing.exists());
+}
+
+#[test]
 fn cleanup_task_logs_removes_expired_across_directories() {
     let tmp = tempfile::tempdir().expect("临时目录");
     let first = tmp.path().join("logs").join("alpha");

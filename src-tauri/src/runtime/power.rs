@@ -18,6 +18,7 @@
 use std::sync::Arc;
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
+use std::sync::mpsc::Sender;
 use std::time::{Duration, Instant, SystemTime};
 
 use windows::Win32::System::Power::{DEVICE_NOTIFY_SUBSCRIBE_PARAMETERS, HPOWERNOTIFY};
@@ -340,13 +341,14 @@ fn wall_from_millis(millis: i64) -> SystemTime {
 
 /// 回调写入、调度线程取走的电源事件标志。
 ///
-/// 回调可能运行在系统线程上，因此只用原子量，不持锁、不分配：
+/// 系统回调以原子量记录事件，再唤醒调度线程：
 /// - `generation`：每次通知递增，供在途探测判新旧（无锁可读）；
 /// - `suspended`：电平状态（suspend 置位、resume 清除），不随 `take` 清空，
 ///   让调度线程在任何时刻都能判断"当前是否睡眠中"；
 /// - 各事件的单调/墙钟毫秒：同轮取到 suspend+resume 时仍能算出真实睡眠时长。
 #[derive(Debug, Default)]
 pub struct PowerSignalSink {
+    wake: Option<Sender<()>>,
     suspend: AtomicBool,
     resume: AtomicBool,
     suspended: AtomicBool,
@@ -367,6 +369,9 @@ impl PowerSignalSink {
         self.suspended.store(true, Ordering::Relaxed);
         self.generation.fetch_add(1, Ordering::AcqRel);
         self.suspend.store(true, Ordering::Release);
+        if let Some(wake) = &self.wake {
+            let _ = wake.send(());
+        }
     }
 
     /// 记录一次 resume 事件（回调线程）。
@@ -378,6 +383,9 @@ impl PowerSignalSink {
         self.suspended.store(false, Ordering::Relaxed);
         self.generation.fetch_add(1, Ordering::AcqRel);
         self.resume.store(true, Ordering::Release);
+        if let Some(wake) = &self.wake {
+            let _ = wake.send(());
+        }
     }
 
     /// 回调侧代际（每次 suspend/resume 递增）。
@@ -451,8 +459,11 @@ pub struct PowerWiring {
 
 impl PowerWiring {
     /// 注册 Windows 休眠/唤醒通知；失败时返回可记录的说明，不阻止启动。
-    pub fn install() -> Self {
-        let sink = Arc::new(PowerSignalSink::default());
+    pub fn install(wake: Sender<()>) -> Self {
+        let sink = Arc::new(PowerSignalSink {
+            wake: Some(wake),
+            ..PowerSignalSink::default()
+        });
         match SuspendResumeRegistration::register(Arc::clone(&sink)) {
             Ok(registration) => Self {
                 signals: Some(sink),
@@ -914,6 +925,21 @@ mod tests {
         assert_eq!(wake.mono_elapsed, Duration::ZERO);
         assert_eq!(wake.slept, Duration::ZERO);
         assert_eq!(tracker.state(), PowerState::Resumed);
+    }
+
+    #[test]
+    fn power_signals_wake_the_scheduler_after_publishing_the_event() {
+        let (wake, receiver) = std::sync::mpsc::channel();
+        let sink = PowerSignalSink {
+            wake: Some(wake),
+            ..PowerSignalSink::default()
+        };
+        sink.notify_suspend();
+        receiver.try_recv().unwrap();
+        assert!(sink.take().suspend.is_some());
+        sink.notify_resume();
+        receiver.try_recv().unwrap();
+        assert!(sink.take().resume.is_some());
     }
 
     #[test]

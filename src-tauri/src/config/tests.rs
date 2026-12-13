@@ -233,7 +233,7 @@ fn minimal_config_uses_documented_defaults() {
     let loaded = fx.load(MINIMAL).expect("最小配置应可加载");
 
     assert!(loaded.issues.is_empty(), "{:?}", loaded.issues);
-    assert_eq!(loaded.config.version, 2);
+    assert_eq!(loaded.config.version, 3);
     assert_eq!(loaded.config.app.language, Language::ZhCn);
     assert_eq!(loaded.config.app.theme, Theme::System);
     assert!(loaded.config.app.confirm_exit);
@@ -513,9 +513,9 @@ fn unknown_field_is_structural() {
 #[test]
 fn unsupported_version_is_structural() {
     let fx = Fx::new();
-    let error = structural(fx.load("version = 3\n").unwrap_err());
+    let error = structural(fx.load("version = 4\n").unwrap_err());
     assert!(
-        error.message.contains("不支持的配置版本 3"),
+        error.message.contains("不支持的配置版本 4"),
         "{}",
         error.message
     );
@@ -526,18 +526,18 @@ fn unsupported_version_is_structural() {
 }
 
 #[test]
-fn v1_config_migrates_to_v2_with_backup() {
+fn v1_config_migrates_to_current_schema_only_in_memory() {
     let fx = Fx::new();
     fx.exe("node");
     let source = "version = 1\n\n[[tasks]]\nid = \"alpha\"\nname = \"甲\"\ncommand = \"node\"\n";
     let path = fx.write_config(source);
     let loaded = fx.load_path(&path).expect("v1 应迁移后加载");
-    assert_eq!(loaded.config.version, 2);
+    assert_eq!(loaded.config.version, 3);
     assert_eq!(loaded.config.task("alpha").expect("任务").id, "alpha");
 
     let backup = fx.root.join("Rook.toml.v1.bak");
-    assert!(backup.exists(), "应生成 .v1.bak");
-    assert_eq!(fs::read_to_string(&backup).expect("读备份"), source);
+    assert!(!backup.exists(), "读取不创建 .v1.bak");
+    assert_eq!(fs::read_to_string(&path).expect("读原配置"), source);
 }
 
 #[test]
@@ -1220,7 +1220,7 @@ fn default_template_is_valid_and_never_overwritten() {
     assert!(write_default_config(&path).expect("首次写入"));
     let first = fs::read_to_string(&path).expect("读取模板");
     assert_eq!(first, default_config_template());
-    assert!(first.contains("version = 2"));
+    assert!(first.contains("version = 3"));
     assert!(first.contains("[[tasks]]"));
 
     // 第二次不覆盖，内容保持不变。
@@ -1358,4 +1358,594 @@ fn missing_file_is_io_error() {
         Err(LoadError::Io { path, .. }) => assert_eq!(path, missing),
         other => panic!("期望 I/O 错误，实际：{other:?}"),
     }
+}
+
+fn job_config() -> String {
+    one_task("node", ".").replacen("version = 1", "version = 3", 1)
+        + "kind = \"job\"\n\n[tasks.job]\nprecheck = \"check\"\nsteps = [\"list\" , \"write\"]\nverify = \"verify\"\n"
+}
+
+fn relation_job(id: &str, fields: &str) -> String {
+    format!(
+        r#"
+[[tasks]]
+id = "{id}"
+name = "{id}"
+kind = "job"
+command = "node"
+working_dir = "."
+{fields}
+[tasks.job]
+precheck = "check"
+steps = ["run"]
+verify = "verify"
+"#
+    )
+}
+
+fn relation_service(id: &str, fields: &str) -> String {
+    format!(
+        r#"
+[[tasks]]
+id = "{id}"
+name = "{id}"
+command = "node"
+working_dir = "."
+{fields}
+"#
+    )
+}
+
+fn relations_config(tasks: &[String]) -> LoadedConfig {
+    let fx = Fx::new();
+    fx.exe("node.exe");
+    fx.load(&("version = 3\n".to_owned() + &tasks.concat()))
+        .unwrap()
+}
+
+fn after(id: &str, parent: &str) -> String {
+    relation_job(
+        id,
+        &format!(r#"trigger = {{ type = "after_success", task = "{parent}" }}"#),
+    )
+}
+
+#[test]
+fn visual_workflow_save_preserves_job_definition_and_rejects_cycles() {
+    let fx = Fx::new();
+    fx.exe("node.exe");
+    let source = "version = 3\n".to_owned()
+        + &relation_job("upstream", "trigger = { type = \"manual\" } # upstream")
+        + &relation_job("report", "trigger = { type = \"manual\" } # report")
+        + &relation_service(
+            "gateway",
+            "[tasks.health]\ntype = \"heartbeat\"\nmax_age_ms = 300000",
+        );
+    let path = fx.write_config(&source);
+    let data_dir = fx.dir("data");
+    let draft = WorkflowDraft {
+        trigger_kind: "after_success".to_owned(),
+        trigger_task: Some("upstream".to_owned()),
+        trigger_event: None,
+        requires_ready: Some("gateway".to_owned()),
+    };
+    let written = save_workflow(
+        &path,
+        "report",
+        &draft,
+        &revision_of(source.as_bytes()),
+        Some(&data_dir),
+    )
+    .unwrap();
+    let saved = fs::read_to_string(&path).unwrap();
+    assert!(saved.starts_with(
+        &("version = 3\n".to_owned()
+            + &relation_job("upstream", "trigger = { type = \"manual\" } # upstream"))
+    ));
+    assert!(saved.contains("# report"));
+    let loaded = fx.load_path(&path).unwrap();
+    assert_eq!(loaded.errors().count(), 0);
+    assert_eq!(loaded.relations.upstream["report"], "upstream");
+    assert_eq!(loaded.relations.requires["report"], "gateway");
+    assert_eq!(
+        loaded
+            .config
+            .task("report")
+            .unwrap()
+            .job
+            .as_ref()
+            .unwrap()
+            .steps,
+        ["run"]
+    );
+
+    let cycle = WorkflowDraft {
+        trigger_task: Some("report".to_owned()),
+        ..draft
+    };
+    let error = save_workflow(
+        &path,
+        "upstream",
+        &cycle,
+        &written.revision,
+        Some(&data_dir),
+    )
+    .unwrap_err();
+    assert!(error.to_string().contains("环路"), "{error}");
+    assert_eq!(fs::read_to_string(&path).unwrap(), saved);
+    assert_eq!(
+        fs::read_to_string(editor::backup_path(&path)).unwrap(),
+        source
+    );
+}
+
+#[test]
+fn workflow_canvas_absent_and_saved_empty_are_distinct() {
+    let fx = Fx::new();
+    let source = "version = 2 # preserve comment\n";
+    let path = fx.write_config(source);
+    let data = fx.dir("data");
+    let canvas = WorkflowCanvasDraft::default();
+    let first = fx.load_path(&path).unwrap();
+    assert_eq!(first.config.workflow_canvas, None);
+
+    let saved = save_workflow_canvas(&path, &canvas, &[], &first.revision, Some(&data)).unwrap();
+    assert!(saved.changed);
+    let loaded = fx.load_path(&path).unwrap();
+    assert_eq!(loaded.config.workflow_canvas, Some(canvas.clone()));
+    assert!(
+        fs::read_to_string(&path)
+            .unwrap()
+            .contains("# preserve comment")
+    );
+    let repeated = save_workflow_canvas(&path, &canvas, &[], &saved.revision, Some(&data)).unwrap();
+    assert!(!repeated.changed);
+    assert_eq!(repeated.revision, saved.revision);
+}
+
+#[test]
+fn workflow_canvas_changes_are_atomic_and_validated_against_the_full_graph() {
+    let fx = Fx::new();
+    fx.exe("node.exe");
+    let source = "version = 3\n".to_owned()
+        + &relation_job(
+            "upstream",
+            "trigger = { type = \"manual\" } # not on canvas",
+        )
+        + &relation_job("middle", "")
+        + &after("report", "middle");
+    let path = fx.write_config(&source);
+    let data = fx.dir("data");
+    let revision = revision_of(source.as_bytes());
+    let canvas = WorkflowCanvasDraft {
+        nodes: [
+            ("middle".to_owned(), WorkflowCanvasNode { x: 0, y: 24_000 }),
+            // A script removed from the config cannot break configuration loading.
+            ("deleted".to_owned(), WorkflowCanvasNode { x: 140, y: 12 }),
+        ]
+        .into_iter()
+        .collect(),
+    };
+    let update = |task: &str, parent: &str| WorkflowCanvasUpdate {
+        task_id: task.to_owned(),
+        draft: WorkflowDraft {
+            trigger_kind: "after_success".to_owned(),
+            trigger_task: Some(parent.to_owned()),
+            trigger_event: None,
+            requires_ready: None,
+        },
+    };
+
+    // A loop crosses a script absent from the displayed canvas and a task unchanged in this save.
+    let cycle = [update("upstream", "report"), update("middle", "upstream")];
+    let error = save_workflow_canvas(&path, &canvas, &cycle, &revision, Some(&data)).unwrap_err();
+    assert!(error.to_string().contains("环路"), "{error}");
+    assert_eq!(fs::read_to_string(&path).unwrap(), source);
+
+    let updates = [update("middle", "upstream"), update("report", "upstream")];
+    let mut invalid_canvas = canvas.clone();
+    invalid_canvas.nodes.get_mut("middle").unwrap().x = -1;
+    let error =
+        save_workflow_canvas(&path, &invalid_canvas, &updates, &revision, Some(&data)).unwrap_err();
+    assert!(error.to_string().contains("画布坐标"), "{error}");
+    assert_eq!(fs::read_to_string(&path).unwrap(), source);
+
+    let saved = save_workflow_canvas(&path, &canvas, &updates, &revision, Some(&data)).unwrap();
+    let text = fs::read_to_string(&path).unwrap();
+    assert!(text.contains("# not on canvas"));
+    assert!(saved.changed);
+    let loaded = fx.load_path(&path).unwrap();
+    assert_eq!(loaded.config.workflow_canvas.as_ref(), Some(&canvas));
+    assert_eq!(loaded.relations.upstream["middle"], "upstream");
+    assert_eq!(loaded.relations.upstream["report"], "upstream");
+    assert_eq!(loaded.errors().count(), 0);
+    let repeat =
+        save_workflow_canvas(&path, &canvas, &updates, &saved.revision, Some(&data)).unwrap();
+    assert!(!repeat.changed);
+    assert!(matches!(
+        save_workflow_canvas(&path, &invalid_canvas, &[], &revision, Some(&data)),
+        Err(EditorError::Conflict { .. })
+    ));
+    assert_eq!(fs::read_to_string(&path).unwrap(), text);
+}
+
+#[test]
+fn workflow_canvas_accepts_declarative_node_tables_and_preserves_position_comments() {
+    let fx = Fx::new();
+    let source = "version = 3\n[workflow_canvas.nodes]\nold = { x = 4, y = 6 } # note\n";
+    let path = fx.write_config(source);
+    let data = fx.dir("data");
+    let mut canvas = fx.load_path(&path).unwrap().config.workflow_canvas.unwrap();
+    canvas.nodes.get_mut("old").unwrap().y = 12;
+    let saved = save_workflow_canvas(
+        &path,
+        &canvas,
+        &[],
+        &revision_of(source.as_bytes()),
+        Some(&data),
+    )
+    .unwrap();
+    assert!(saved.changed);
+    assert_eq!(
+        fs::read_to_string(&path).unwrap(),
+        source.replace("y = 6", "y = 12")
+    );
+}
+
+#[test]
+fn night_settings_save_upgrades_old_config_and_checks_the_edited_window() {
+    let fx = Fx::new();
+    let source = "version = 2 # 原来是 v2\n[app]\nconfirm_exit = false # 已自定义\n";
+    let path = fx.write_config(source);
+    let data_dir = fx.dir("data");
+    let settings = NightSettings {
+        enabled: true,
+        start: "22:15".to_owned(),
+        end: "06:20".to_owned(),
+    };
+    let saved = save_night_settings(
+        &path,
+        &settings,
+        &revision_of(source.as_bytes()),
+        Some(&data_dir),
+    )
+    .unwrap();
+    let text = fs::read_to_string(&path).unwrap();
+    assert!(text.contains("version = 3 # 原来是 v2"));
+    assert!(text.contains("confirm_exit = false # 已自定义"));
+    let night = fx.load_path(&path).unwrap().config.night;
+    assert!(night.enabled);
+    assert_eq!(crate::schedule::format_time(night.start), "22:15");
+    assert_eq!(crate::schedule::format_time(night.end), "06:20");
+    let invalid = NightSettings {
+        end: settings.start.clone(),
+        ..settings
+    };
+    assert_eq!(
+        save_night_settings(&path, &invalid, &saved.revision, Some(&data_dir))
+            .unwrap_err()
+            .stage(),
+        "parse",
+    );
+    assert_eq!(fs::read_to_string(path).unwrap(), text);
+}
+
+#[test]
+fn relation_index_builds_chain_and_keeps_downstreams_in_config_order() {
+    let loaded = relations_config(&[
+        relation_job("a", r#"requires_ready = "source""#),
+        after("c", "a"),
+        after("b", "a"),
+        after("d", "b"),
+        relation_service(
+            "source",
+            r#"health = { type = "heartbeat", max_age_ms = 30000 }"#,
+        ),
+    ]);
+    assert_eq!(loaded.errors().count(), 0, "{:?}", loaded.issues);
+    assert_eq!(loaded.relations.downstreams["a"], ["c", "b"]);
+    assert_eq!(loaded.relations.downstreams["b"], ["d"]);
+    assert_eq!(loaded.relations.upstream["c"], "a");
+    assert_eq!(loaded.relations.upstream["d"], "b");
+    assert_eq!(loaded.relations.requires["a"], "source");
+}
+
+#[test]
+fn relation_validation_reports_unknown_references_by_field() {
+    let loaded = relations_config(&[
+        after("a", "missing_parent"),
+        relation_job("b", r#"requires_ready = "missing_service""#),
+    ]);
+    let errors: Vec<_> = loaded.errors().collect();
+    assert_eq!(errors.len(), 2);
+    assert_eq!(errors[0].path, "tasks[0].trigger.task");
+    assert_eq!(errors[0].task_id.as_deref(), Some("a"));
+    assert!(errors[0].message.contains("missing_parent"));
+    assert_eq!(errors[1].path, "tasks[1].requires_ready");
+    assert!(errors[1].message.contains("missing_service"));
+    assert!(loaded.relations.upstream.is_empty() && loaded.relations.requires.is_empty());
+}
+
+#[test]
+fn relation_validation_requires_the_correct_target_kinds() {
+    let loaded = relations_config(&[
+        relation_service("source", ""),
+        after("a", "source"),
+        relation_job("b", r#"requires_ready = "a""#),
+    ]);
+    let errors: Vec<_> = loaded.errors().collect();
+    assert_eq!(errors.len(), 2);
+    assert_eq!(errors[0].path, "tasks[1].trigger.task");
+    assert!(errors[0].message.contains("source") && errors[0].message.contains("job"));
+    assert_eq!(errors[1].path, "tasks[2].requires_ready");
+    assert!(errors[1].message.contains("service"));
+}
+
+#[test]
+fn relation_validation_distinguishes_success_self_reference_from_self_wait() {
+    let loaded = relations_config(&[
+        after("a", "a"),
+        relation_service("source", r#"requires_ready = "source""#),
+    ]);
+    let errors: Vec<_> = loaded.errors().collect();
+    assert_eq!(errors.len(), 2);
+    assert_eq!(errors[0].path, "tasks[0].trigger.task");
+    assert!(errors[0].message.contains("订阅自身"));
+    assert_eq!(errors[1].path, "tasks[1].requires_ready");
+    assert!(errors[1].message.contains("等待自身"));
+}
+
+#[test]
+fn relation_validation_shows_the_complete_two_node_cycle() {
+    let loaded = relations_config(&[after("a", "b"), after("b", "a")]);
+    let errors: Vec<_> = loaded.errors().collect();
+    assert_eq!(errors.len(), 2);
+    assert!(
+        errors
+            .iter()
+            .all(|issue| issue.message.contains("a → b → a"))
+    );
+    assert!(loaded.relations.upstream.is_empty() && loaded.relations.downstreams.is_empty());
+}
+
+#[test]
+fn relation_validation_shows_the_complete_three_node_cycle_from_a_branch() {
+    let loaded = relations_config(&[
+        after("branch", "a"),
+        after("a", "b"),
+        after("b", "c"),
+        after("c", "a"),
+    ]);
+    let errors: Vec<_> = loaded.errors().collect();
+    assert_eq!(errors.len(), 3);
+    for (offset, issue) in errors.iter().enumerate() {
+        assert_eq!(issue.path, format!("tasks[{}].trigger.task", offset + 1));
+        assert!(issue.message.contains("a → b → c → a"), "{issue:?}");
+    }
+}
+
+#[test]
+fn relation_validation_rejects_process_only_readiness() {
+    let loaded = relations_config(&[
+        relation_service("source", r#"health = { type = "process" }"#),
+        relation_job("a", r#"requires_ready = "source""#),
+    ]);
+    let issue = loaded.errors().next().unwrap();
+    assert_eq!(issue.path, "tasks[1].requires_ready");
+    assert!(issue.message.contains("heartbeat 或 http"));
+}
+
+#[test]
+fn service_start_dependencies_reject_cycles() {
+    let service = |id, required| {
+        relation_service(
+            id,
+            &format!(
+                r#"
+requires_ready = "{required}"
+health = {{ type = "heartbeat", max_age_ms = 10000 }}
+"#
+            ),
+        )
+    };
+    let loaded = relations_config(&[service("a", "b"), service("b", "a")]);
+    assert!(loaded.relations.requires.is_empty());
+    let errors: Vec<_> = loaded.errors().collect();
+    assert_eq!(errors.len(), 2);
+    assert!(errors.iter().all(
+        |issue| issue.path.ends_with(".requires_ready") && issue.message.contains("a → b → a")
+    ));
+}
+
+#[test]
+fn window_trigger_requires_an_enabled_schedule() {
+    let loaded = relations_config(&[relation_job("a", r#"trigger = { type = "window_enter" }"#)]);
+    let issue = loaded.errors().next().unwrap();
+    assert_eq!(issue.path, "tasks[0].trigger.type");
+    assert!(issue.message.contains("运行时段"));
+}
+
+#[test]
+fn v3_loads_job_night_settings_and_trigger_forms() {
+    let fx = Fx::new();
+    fx.exe("node.exe");
+    let source = job_config().replace("version = 3", "version = 3\n[night]\nenabled = true\nstart = \"22:30\"")
+        .replace("[tasks.job]", "requires_ready = \"source\"\ntrigger = { type = \"after_success\" , task = \"parent\" }\n[tasks.job]")
+        + &relation_job("parent", "")
+        + &relation_service("source", r#"health = { type = "http", url = "http://127.0.0.1/ready" }"#);
+    for text in [
+        source.clone(),
+        source.replace(
+            "trigger = { type = \"after_success\" , task = \"parent\" }",
+            "[tasks.trigger]\ntype = \"after_success\"\ntask = \"parent\"",
+        ),
+    ] {
+        let loaded = fx.load(&text).unwrap();
+        assert!(loaded.is_task_valid("t"), "{:?}", loaded.issues);
+        let task = loaded.config.task("t").unwrap();
+        assert_eq!(task.kind, TaskKind::Job);
+        assert_eq!(task.night_policy, NightPolicy::Defer);
+        assert_eq!(task.trigger.kind, TriggerKind::AfterSuccess);
+        assert_eq!(task.trigger.task.as_deref(), Some("parent"));
+        assert_eq!(task.requires_ready.as_deref(), Some("source"));
+        let job = task.job.as_ref().unwrap();
+        assert_eq!(job.precheck, "check");
+        assert_eq!(job.steps, ["list", "write"]);
+        assert_eq!(job.verify, "verify");
+        assert_eq!(job.phase_timeout_ms, 60_000);
+        assert!(loaded.config.night.enabled);
+        assert_eq!(loaded.config.night.start.to_string(), "22:30:00");
+        assert_eq!(loaded.config.night.end.to_string(), "07:00:00");
+    }
+}
+
+#[test]
+fn v3_reports_invalid_job_fields_without_rejecting_the_document() {
+    let fx = Fx::new();
+    fx.exe("node.exe");
+    let source = job_config();
+    let cases = [
+        (
+            source.split("[tasks.job]").next().unwrap().to_owned(),
+            "job",
+        ),
+        (
+            source.replace("kind = \"job\"", "kind = \"service\""),
+            "job",
+        ),
+        (source.replace("\"write\"", "\"list\""), "job.steps[1]"),
+        (
+            source.replace("verify = \"verify\"", "verify = \"\""),
+            "job.verify",
+        ),
+        (source.replace("\"check\"", "\"Check-1\""), "job.precheck"),
+        (source.replace("[\"list\" , \"write\"]", "[]"), "job.steps"),
+        (
+            source.replace("[tasks.job]", "night_policy = \"light\"\n[tasks.job]"),
+            "night_policy",
+        ),
+        (
+            source.replace(
+                "kind = \"job\"",
+                "kind = \"service\"\nnight_policy = \"defer\"",
+            ),
+            "night_policy",
+        ),
+        (
+            source.replace("[tasks.job]", "auto_start = true\n[tasks.job]"),
+            "auto_start",
+        ),
+        (source.clone() + "[tasks.restart]\n", "restart"),
+        (
+            source.clone() + "phase_timeout_ms = 999\n",
+            "job.phase_timeout_ms",
+        ),
+        (
+            source.replace(
+                "[tasks.job]",
+                "trigger = { type = \"after_success\" }\n[tasks.job]",
+            ),
+            "trigger.task",
+        ),
+        (
+            source.replace(
+                "[tasks.job]",
+                "trigger = { type = \"window_enter\", task = \"parent\" }\n[tasks.job]",
+            ),
+            "trigger.task",
+        ),
+        (
+            source.replace("[tasks.job]", "requires_ready = \" \"\n[tasks.job]"),
+            "requires_ready",
+        ),
+        (
+            source.replace("[tasks.job]", "requires_ready = \"t\"\n[tasks.job]"),
+            "requires_ready",
+        ),
+    ];
+    for (text, field) in cases {
+        let loaded = fx.load(&text).unwrap();
+        let issue = issue_with_path(&loaded, &format!("tasks[0].{field}"));
+        assert_eq!(issue.task_id.as_deref(), Some("t"));
+        assert_eq!(issue.severity, Severity::Error);
+        assert!(!loaded.is_task_valid("t"));
+    }
+}
+
+#[test]
+fn v3_night_marks_the_actual_field_even_when_a_task_has_the_same_key() {
+    let fx = Fx::new();
+    for (text, path, line) in [
+        (
+            "version = 3\n[night]\nstart = \"25:00\"\n",
+            "night.start",
+            3,
+        ),
+        (
+            "version = 3\n[night]\nstart = \"07:00\"\n",
+            "night.start",
+            3,
+        ),
+        (
+            "version = 3\n[night]\nstart = \"12:00\"\nend = \"12:00\"\n",
+            "night.end",
+            4,
+        ),
+    ] {
+        let error = structural(fx.load(text).unwrap_err());
+        assert_eq!(error.path, path);
+        assert_eq!(error.line, line);
+        assert!(error.col > 1);
+    }
+}
+
+#[test]
+fn v2_services_and_snapshot_are_equivalent_to_v3_defaults() {
+    let fx = Fx::new();
+    fx.exe("node.exe");
+    let original = full_example(&fx).replacen("version = 1", "version = 2", 1);
+    let v2 = fx.load(&original).unwrap();
+    let config_path = &v2.config_path;
+    assert_eq!(fs::read_to_string(config_path).unwrap(), original);
+    assert!(!migrate::backup_path(config_path, 2).exists());
+    let v3 = fx
+        .load(&original.replacen("version = 2", "version = 3", 1))
+        .unwrap();
+    assert_eq!(v2.config, v3.config);
+    assert_eq!(v2.issues, v3.issues);
+    assert_eq!(v2.config.tasks.len(), 3);
+    for task in &v2.config.tasks {
+        assert_eq!(task.kind, TaskKind::Service);
+        assert_eq!(task.night_policy, NightPolicy::Keep);
+        assert_eq!(task.trigger.kind, TriggerKind::Manual);
+        assert!(task.job.is_none());
+    }
+    let mut old = crate::snapshot::Snapshot::from_loaded(&v2);
+    let new = crate::snapshot::Snapshot::from_loaded(&v3);
+    old.config_revision.clone_from(&new.config_revision);
+    assert_eq!(old, new);
+}
+
+#[test]
+fn run_once_uses_process_exit_without_coarse_health_warning() {
+    let fx = Fx::new();
+    fx.exe("node.exe");
+    let dir = fx.toml_path(&fx.dir("wd"));
+    let source = format!(
+        r#"
+version = 2
+[[tasks]]
+id = "once"
+name = "Once"
+command = "node"
+working_dir = "{dir}"
+[tasks.restart]
+mode = "never"
+"#
+    );
+    let loaded = fx.load(&source).unwrap();
+    assert!(loaded.is_task_valid("once"), "{:?}", loaded.issues);
+    assert!(!loaded.warnings().any(|i| i.message.contains("粗粒度")));
+    let service = fx.load(&source.replace("never", "on-failure")).unwrap();
+    assert!(service.warnings().any(|i| i.message.contains("粗粒度")));
 }

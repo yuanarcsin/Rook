@@ -21,7 +21,7 @@ mod tests;
 
 pub use heartbeat::{
     FsHeartbeatSource, HEARTBEAT_LIMIT, HeartbeatProbe, HeartbeatReport, HeartbeatSource,
-    HeartbeatSpec,
+    HeartbeatSpec, ServiceSuccess,
 };
 pub use http::{
     BODY_LIMIT, HttpProbe, HttpRequest, HttpResponse, HttpSpec, HttpTransport, HttpTransportError,

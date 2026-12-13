@@ -49,23 +49,29 @@ pub enum NotificationKind {
     CrashLoop,
     /// 启动窗口限速：窗口内启动次数超过上限，paused(restart_budget)。
     RestartBudget,
-    /// 启动失败且不会自动重启（如 `restart.mode=never`）。
+    /// 脚本启动或运行失败且不会自动重启（如 `restart.mode=never`）。
     StartFailed,
     /// 停止超时升级：进程可能仍在运行。
     StopTimeout,
     /// 配置加载失败（结构错误）。
     ConfigError,
+    /// 一次性任务失败。
+    JobFailed,
+    /// 夜间延后提醒的汇总。
+    NightDigest,
 }
 
 impl NotificationKind {
     /// 全部类型（用于遍历清理/测试）。
-    pub const ALL: [Self; 6] = [
+    pub const ALL: [Self; 8] = [
         Self::NeedsHuman,
         Self::CrashLoop,
         Self::RestartBudget,
         Self::StartFailed,
         Self::StopTimeout,
         Self::ConfigError,
+        Self::JobFailed,
+        Self::NightDigest,
     ];
 
     /// 稳定的英文标识（事件负载/日志/前端共用）。
@@ -77,6 +83,8 @@ impl NotificationKind {
             Self::StartFailed => "start_failed",
             Self::StopTimeout => "stop_timeout",
             Self::ConfigError => "config_error",
+            Self::JobFailed => "job_failed",
+            Self::NightDigest => "night_digest",
         }
     }
 
@@ -86,21 +94,24 @@ impl NotificationKind {
             Self::NeedsHuman => "需要人工处理",
             Self::CrashLoop => "任务已暂停（连续失败）",
             Self::RestartBudget => "任务已暂停（重启过于频繁）",
-            Self::StartFailed => "任务启动失败",
+            Self::StartFailed => "脚本运行失败",
             Self::StopTimeout => "任务停止超时",
             Self::ConfigError => "配置加载失败",
+            Self::JobFailed => "一次性任务失败",
+            Self::NightDigest => "夜间任务告警摘要",
         }
     }
 
-    /// 通知级别：needs_human 为中，其余为高（docs/05 §8）。
+    /// 默认级别。夜间摘要使用所汇总告警中的最高级别。
     pub fn level(self) -> NotificationLevel {
         match self {
-            Self::NeedsHuman => NotificationLevel::Medium,
+            Self::NeedsHuman | Self::NightDigest => NotificationLevel::Medium,
             Self::CrashLoop
             | Self::RestartBudget
             | Self::StartFailed
             | Self::StopTimeout
-            | Self::ConfigError => NotificationLevel::High,
+            | Self::ConfigError
+            | Self::JobFailed => NotificationLevel::High,
         }
     }
 }
@@ -297,6 +308,10 @@ impl NotificationCenter {
             return items;
         }
         vec![merge_batch(&items)]
+    }
+
+    pub(crate) fn pop_pending(&mut self) -> Option<RaisedNotification> {
+        self.pending.pop()
     }
 
     /// 待投递条数（测试/诊断用）。
@@ -616,6 +631,6 @@ mod tests {
         }
         assert_eq!(NotificationKind::CrashLoop.as_str(), "crash_loop");
         assert_eq!(NotificationLevel::High.as_str(), "high");
-        assert_eq!(NotificationKind::ALL.len(), 6);
+        assert_eq!(NotificationKind::ALL.len(), 8);
     }
 }

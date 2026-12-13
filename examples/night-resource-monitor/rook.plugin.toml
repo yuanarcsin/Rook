@@ -1,0 +1,32 @@
+schema = 1
+
+[plugin]
+id = "night-resource-monitor"
+name = "夜间资源守护"
+version = "1.0.0"
+description = "在设定时段监测 CPU 和内存压力。用户空闲且高占用持续时，可向明确授权的应用请求正常关闭。"
+
+[run]
+command = '%SystemRoot%\System32\WindowsPowerShell\v1.0\powershell.exe'
+args = ["-NoLogo", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "RemoteSigned", "-File", "monitor.ps1"]
+working_dir = "."
+auto_start = false
+elevated = false
+
+[health]
+type = "heartbeat"
+# 采样间隔最长 120 秒，留 60 秒余量。
+max_age_ms = 180000
+startup_grace_ms = 30000
+
+[restart]
+mode = "on-failure"
+max_consecutive_failures = 3
+
+[schedule]
+enabled = true
+
+[[schedule.windows]]
+days = ["mon", "tue", "wed", "thu", "fri", "sat", "sun"]
+start = "23:00"
+end = "07:00"

@@ -10,9 +10,10 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use chrono::{DateTime, Utc};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 
 use super::state::{BusinessSignal, FailureKind, HealthProbe, HealthWarning, ProbeReport};
+use crate::{config::valid_workflow_event, state_store::Timestamp};
 
 /// 心跳文件最大读取字节数；超过即按损坏内容失败并告警。
 pub const HEARTBEAT_LIMIT: usize = 64 * 1024;
@@ -62,6 +63,32 @@ pub struct HeartbeatReport {
     pub detail: Option<String>,
     /// 距最近一次内容变化的时间；从未见过为 `None`。
     pub age: Option<Duration>,
+    pub workflow_ready: Option<bool>,
+    pub success: Option<ServiceSuccess>,
+}
+
+/// 常驻脚本主动报告的已确认业务结果，重复报告沿用相同 ID 与时间。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ServiceSuccess {
+    pub event: String,
+    pub id: String,
+    pub at: Timestamp,
+    pub expires_at: Timestamp,
+}
+
+impl ServiceSuccess {
+    pub(crate) fn valid_at(&self, now: Timestamp) -> bool {
+        valid_workflow_event(&self.event)
+            && !self.id.is_empty()
+            && self.id.len() <= 128
+            && self.id.bytes().all(|byte| {
+                byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.' | b':')
+            })
+            && self.at <= now
+            && now < self.expires_at
+            && self.expires_at.datetime() - self.at.datetime() <= chrono::TimeDelta::hours(24)
+    }
 }
 
 /// 心跳探针。
@@ -72,6 +99,7 @@ pub struct HeartbeatProbe {
     have_seen: bool,
     last_hash: Option<u64>,
     last_seq: Option<i64>,
+    workflow_seq: Option<i64>,
 }
 
 impl HeartbeatProbe {
@@ -93,6 +121,7 @@ impl HeartbeatProbe {
             have_seen: false,
             last_hash: None,
             last_seq: None,
+            workflow_seq: None,
         }
     }
 
@@ -107,6 +136,8 @@ impl HeartbeatProbe {
             status: None,
             seq: None,
             detail: None,
+            workflow_ready: None,
+            success: None,
             age: if self.have_seen {
                 Some(now.saturating_duration_since(self.last_change))
             } else {
@@ -245,6 +276,26 @@ impl HealthProbe for HeartbeatProbe {
             BusinessSignal::NotReported
         };
 
+        // 旧式心跳仍用于健康探测。编排信号需要来自当前实例及递增的观测。
+        let workflow = fresh
+            && parsed.instance.as_deref() == Some(self.spec.instance_id.as_str())
+            && !warnings.iter().any(|warning| {
+                matches!(
+                    warning,
+                    HealthWarning::ClockSkew { .. }
+                        | HealthWarning::TimestampInvalid
+                        | HealthWarning::TimestampMissing
+                )
+            })
+            && parsed.seq.is_some_and(|seq| {
+                seq >= 0
+                    && self
+                        .workflow_seq
+                        .is_none_or(|last| seq > last || (!changed && seq == last))
+            });
+        if workflow {
+            self.workflow_seq = parsed.seq;
+        }
         let heartbeat = HeartbeatReport {
             seen: self.have_seen,
             changed,
@@ -252,6 +303,11 @@ impl HealthProbe for HeartbeatProbe {
             seq: parsed.seq,
             detail: parsed.detail.clone(),
             age,
+            workflow_ready: workflow.then_some(parsed.ready).flatten(),
+            success: workflow
+                .then_some(parsed.success)
+                .flatten()
+                .filter(|success| success.valid_at(Timestamp::now())),
         };
 
         let latency = started.elapsed();
@@ -302,6 +358,10 @@ struct JsonHeartbeat {
     status: Option<String>,
     #[serde(default)]
     detail: Option<String>,
+    #[serde(default)]
+    ready: Option<serde_json::Value>,
+    #[serde(default)]
+    success: Option<serde_json::Value>,
 }
 
 struct ParsedHeartbeat {
@@ -310,6 +370,8 @@ struct ParsedHeartbeat {
     ts: Option<String>,
     status: Option<String>,
     detail: Option<String>,
+    ready: Option<bool>,
+    success: Option<ServiceSuccess>,
 }
 
 fn parse_heartbeat(bytes: &[u8]) -> Result<ParsedHeartbeat, String> {
@@ -328,6 +390,10 @@ fn parse_heartbeat(bytes: &[u8]) -> Result<ParsedHeartbeat, String> {
             ts: payload.ts,
             status: payload.status,
             detail: payload.detail,
+            ready: payload.ready.and_then(|value| value.as_bool()),
+            success: payload
+                .success
+                .and_then(|value| serde_json::from_value(value).ok()),
         });
     }
 
@@ -346,5 +412,7 @@ fn parse_heartbeat(bytes: &[u8]) -> Result<ParsedHeartbeat, String> {
         ts: Some(text.to_owned()),
         status: None,
         detail: None,
+        ready: None,
+        success: None,
     })
 }

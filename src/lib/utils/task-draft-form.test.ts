@@ -31,6 +31,72 @@ function validForm(patch: Partial<DraftForm> = {}): DraftForm {
   };
 }
 
+describe("job 草稿", () => {
+  const validJob = () => validForm({
+    kind: "job",
+    nightPolicy: "defer",
+    triggerKind: "after_success",
+    triggerTask: "inventory",
+    requiresReady: "data-source",
+    job: { precheck: "read_index", steps: ["write", "publish"], verify: "compare_totals", phaseTimeoutMs: "90000" },
+  });
+
+  it("往返保留字段、关系和步骤顺序", () => {
+    const form = validJob();
+    form.job.steps.reverse();
+    const draft = draftOfForm(form);
+    expect(draft).toMatchObject({
+      kind: "job", nightPolicy: "defer", triggerKind: "after_success",
+      triggerTask: "inventory", requiresReady: "data-source",
+      job: { precheck: "read_index", steps: ["publish", "write"], verify: "compare_totals", phaseTimeoutMs: 90_000 },
+    });
+    expect(formOfDraft(draft)).toEqual(form);
+  });
+
+  it("切换为 service 时省略一次性任务字段", () => {
+    const draft = draftOfForm({ ...validJob(), kind: "service", nightPolicy: "keep" });
+    expect(draft).toMatchObject({ kind: "service", triggerKind: "manual", triggerTask: null, requiresReady: "data-source", job: null });
+  });
+
+  it("校验触发关系与夜间策略", () => {
+    expect(() => draftOfForm({ ...validJob(), triggerTask: "" })).toThrow("trigger.task");
+    expect(() => draftOfForm({ ...validJob(), triggerTask: "ykt-gateway" })).toThrow("不能引用自身");
+    expect(() => draftOfForm({ ...validJob(), nightPolicy: "light" })).toThrow("night_policy");
+    const manual = draftOfForm({ ...validJob(), triggerKind: "manual", autoStart: true });
+    expect(manual.triggerTask).toBeNull();
+    expect(manual.autoStart).toBe(false);
+  });
+
+  it("拒绝缺失、非法或过长的动作 ID", () => {
+    const form = validJob();
+    form.job.steps = [];
+    expect(() => draftOfForm(form)).toThrow("job.steps");
+    form.job.steps = ["write-file"];
+    expect(() => draftOfForm(form)).toThrow("job.steps[0]");
+    form.job.steps = ["a".repeat(65)];
+    expect(() => draftOfForm(form)).toThrow("job.steps[0]");
+    form.job.steps = ["write"];
+    form.job.precheck = "";
+    expect(() => draftOfForm(form)).toThrow("job.precheck");
+    form.job.precheck = "read";
+    form.job.verify = "";
+    expect(() => draftOfForm(form)).toThrow("job.verify");
+  });
+
+  it("检查跨阶段的动作重复和超时范围", () => {
+    const form = validJob();
+    form.job.verify = "publish";
+    expect(() => draftOfForm(form)).toThrow("与 job.steps[1] 重复");
+    form.job.verify = "compare_totals";
+    for (const invalid of ["999", "86400001", "1.5"]) {
+      form.job.phaseTimeoutMs = invalid;
+      expect(() => draftOfForm(form)).toThrow("job.phase_timeout_ms");
+    }
+    form.job.phaseTimeoutMs = "86400000";
+    expect(draftOfForm(form).job?.phaseTimeoutMs).toBe(86_400_000);
+  });
+});
+
 function draftResult(newRevision = "next"): TaskDraftResult {
   return {
     newRevision,
@@ -81,6 +147,14 @@ describe("blankForm / draftOfForm 默认值闭环", () => {
   it("id 为空时拒绝生成草稿", () => {
     expect(() => draftOfForm(validForm({ id: "  " }))).toThrow("id 不能为空");
     expect(() => draftOfForm(blankForm())).toThrow("id 不能为空");
+  });
+
+  it("标识与名称遵循后端约束，避免新建即无效的脚本", () => {
+    expect(() => draftOfForm(validForm({ id: "_abc" }))).toThrow("标识");
+    expect(() => draftOfForm(validForm({ id: "A12" }))).toThrow("标识");
+    expect(() => draftOfForm(validForm({ name: " " }))).toThrow("名称");
+    expect(() => draftOfForm(validForm({ name: "文".repeat(65) }))).toThrow("名称");
+    expect(draftOfForm(validForm({ id: "job-1_x", name: "🌱".repeat(64) })).id).toBe("job-1_x");
   });
 
   it("工作目录与命令不能为空", () => {

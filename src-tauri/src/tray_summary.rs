@@ -31,6 +31,8 @@ pub(crate) enum AggregateLevel {
 pub(crate) enum TrayTone {
     /// 运行中且无异常。
     Running,
+    /// 一次性任务尚未开工。
+    Waiting,
     /// 任务级配置无效。
     Invalid,
     /// 退避重试 / 启动失败 / 非 0 自然退出 / 启动中、停止中。
@@ -56,6 +58,8 @@ pub(crate) struct TraySummary {
     needs_human: usize,
     /// 已停止或已禁用。
     stopped: usize,
+    waiting: usize,
+    night_waiting_runs: Option<u32>,
     /// 整份配置不可用（结构错误 / 读取失败）。
     config_error: bool,
 }
@@ -81,6 +85,7 @@ pub(crate) fn aggregate(snapshot: &Snapshot) -> TraySummary {
     let mut summary = TraySummary {
         total: snapshot.tasks.len(),
         config_error: snapshot.config_error.is_some(),
+        night_waiting_runs: (snapshot.night.mode == "night").then_some(snapshot.night.waiting_jobs),
         ..TraySummary::default()
     };
     let mut level = if summary.config_error {
@@ -94,6 +99,10 @@ pub(crate) fn aggregate(snapshot: &Snapshot) -> TraySummary {
             TrayTone::Running => {
                 summary.normal += 1;
                 AggregateLevel::Green
+            }
+            TrayTone::Waiting => {
+                summary.waiting += 1;
+                AggregateLevel::Gray
             }
             TrayTone::Invalid => {
                 summary.abnormal += 1;
@@ -138,6 +147,7 @@ pub(crate) fn classify(task: &TaskSnapshot) -> TrayTone {
         return TrayTone::Failing;
     }
     match status(task) {
+        Some("waiting") => TrayTone::Waiting,
         Some("running") => TrayTone::Running,
         // 尚未稳定：启动中/停止中都按"未就绪"计入异常（琥珀）。
         Some("starting" | "stopping") => TrayTone::Failing,
@@ -147,6 +157,9 @@ pub(crate) fn classify(task: &TaskSnapshot) -> TrayTone {
 
 /// 失败判定：监督层退避、最近一次启动失败，或自然退出且退出码非 0。
 pub(crate) fn is_failing(task: &TaskSnapshot) -> bool {
+    if task.kind == "job" && task.display_status == "failed" {
+        return true;
+    }
     if task.supervisor.last_status.as_deref() == Some("backoff") {
         return true;
     }
@@ -161,6 +174,9 @@ pub(crate) fn is_failing(task: &TaskSnapshot) -> bool {
 
 /// 运行时状态字符串；没有运行时视图时视为"无状态"（空闲）。
 fn status(task: &TaskSnapshot) -> Option<&str> {
+    if task.kind == "job" {
+        return Some(&task.display_status);
+    }
     task.runtime.as_ref().map(|runtime| runtime.status.as_str())
 }
 
@@ -174,10 +190,12 @@ pub(crate) fn status_label(display: &str) -> &'static str {
         "unknown" => "未知",
         "starting" => "启动中",
         "running" => "运行中",
+        "waiting" => "等待中",
         "stopping" => "停止中",
         "paused" => "已暂停",
         "needs_human" => "需要人工处理",
         "backoff" => "退避重试",
+        "failed" => "运行失败",
         "disabled" => "已禁用",
         "stopped" => "已停止",
         _ => "未知",
@@ -193,9 +211,9 @@ pub(crate) fn level_label(level: AggregateLevel) -> &'static str {
     }
 }
 
-/// 计数文案：只列出非零桶，顺序固定为 正常 · 异常 · 暂停 · 需要人工 · 停止。
+/// 计数文案：只列出非零桶，等待数标明当前是否处于夜间模式。
 pub(crate) fn counts_text(summary: &TraySummary) -> String {
-    let mut parts: Vec<String> = Vec::with_capacity(5);
+    let mut parts: Vec<String> = Vec::with_capacity(6);
     if summary.normal > 0 {
         parts.push(format!("{} 正常", summary.normal));
     }
@@ -207,6 +225,11 @@ pub(crate) fn counts_text(summary: &TraySummary) -> String {
     }
     if summary.needs_human > 0 {
         parts.push(format!("{} 需要人工", summary.needs_human));
+    }
+    match summary.night_waiting_runs {
+        Some(waiting) if waiting > 0 => parts.push(format!("{waiting} 夜间等待中")),
+        _ if summary.waiting > 0 => parts.push(format!("{} 等待中", summary.waiting)),
+        _ => {}
     }
     if summary.stopped > 0 {
         parts.push(format!("{} 停止", summary.stopped));
@@ -267,6 +290,18 @@ mod tests {
 
     fn task(id: &str) -> TaskSnapshot {
         TaskSnapshot {
+            kind: "service".to_owned(),
+            night_policy: "keep".to_owned(),
+            trigger: crate::snapshot::TriggerView {
+                kind: "manual".to_owned(),
+                task: None,
+                event: None,
+            },
+            requires_ready: None,
+            waiting_ready: false,
+            job: None,
+            run: None,
+            last_close: None,
             id: id.to_owned(),
             name: id.to_owned(),
             enabled: true,
@@ -274,6 +309,7 @@ mod tests {
             args: Vec::new(),
             working_dir: "C:/work".to_owned(),
             auto_start: false,
+            restart_mode: "on-failure".to_owned(),
             elevated: false,
             notify: false,
             health_type: "process".to_owned(),
@@ -361,6 +397,7 @@ mod tests {
 
     fn snapshot(tasks: Vec<TaskSnapshot>) -> Snapshot {
         Snapshot {
+            sequence: 0,
             app_version: "0.0.0".to_owned(),
             config_path: "C:/Rook.toml".to_owned(),
             config_revision: "rev-test".to_owned(),
@@ -371,7 +408,32 @@ mod tests {
             confirm_exit: true,
             tray_hint_pending: false,
             config_watch: crate::config::ConfigWatchView::default(),
+            night: crate::snapshot::NightView::default(),
+            workflow_canvas: None,
         }
+    }
+
+    #[test]
+    fn job_waiting_count_keeps_running_and_failure_severity() {
+        let mut waiting = task("report");
+        waiting.kind = "job".to_owned();
+        waiting.display_status = "waiting".to_owned();
+        let mut running = waiting.clone();
+        running.id = "inventory".to_owned();
+        running.display_status = "running".to_owned();
+        let mut view = snapshot(vec![waiting, running.clone()]);
+        assert_eq!(menu_summary_text(&view), "1 正常 · 1 等待中");
+        assert_eq!(aggregate(&view).level(), AggregateLevel::Green);
+
+        view.night.mode = "night".to_owned();
+        view.night.waiting_jobs = 2;
+        assert!(tooltip_text(&view).contains("1 正常 · 2 夜间等待中"));
+
+        running.display_status = "failed".to_owned();
+        view.tasks.push(running);
+        assert_eq!(aggregate(&view).level(), AggregateLevel::Amber);
+        view.tasks.push(paused("service"));
+        assert_eq!(aggregate(&view).level(), AggregateLevel::Red);
     }
 
     /// 红 > 琥珀 > 绿 > 灰：只要有一个暂停任务，全绿的其余任务也不能压成绿。

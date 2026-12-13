@@ -278,6 +278,12 @@ mod orchestration {
         engine_host::lock(&engine).finish_shutdown(reason, &outcome);
         // 停止配置监听线程：退出后不再重载/写日志；join 在 Engine 锁外。
         engine_host::stop_config_watch(&engine);
+        // 等待后台状态写入排空：`persist` 已改成异步，退出前必须确认最后意图落盘。
+        // 只取锁读一个布尔结果前先把 writer 的 flush 放在锁外执行。
+        let flushed = engine_host::lock(&engine).flush_state(std::time::Duration::from_secs(3));
+        if !flushed {
+            tracing::warn!("退出时 state.json 仍有待写请求，可能丢失最后一次保存");
+        }
         coordinator.complete(outcome.clone());
         outcome
     }

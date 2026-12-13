@@ -1,0 +1,52 @@
+version = 3
+
+[autostart]
+enabled = false
+
+[night]
+enabled = true
+start = "23:00"
+end = "07:00"
+
+[[tasks]]
+id = "local-source"
+name = "本地数据源"
+kind = "service"
+command = "node"
+args = ["source.mjs"]
+working_dir = "."
+auto_start = true
+night_policy = "light"
+health = { type = "http", url = "http://127.0.0.1:8765/ready", expect_status = [200], interval_ms = 1000, startup_grace_ms = 120000 }
+
+[[tasks]]
+id = "inventory"
+name = "采集清单"
+kind = "job"
+command = "node"
+args = ["inventory.mjs"]
+working_dir = "."
+night_policy = "keep"
+requires_ready = "local-source"
+trigger = { type = "manual" }
+
+[tasks.job]
+precheck = "check_source"
+steps = ["list_files", "write_index"]
+verify = "verify_index"
+phase_timeout_ms = 60000
+
+[[tasks]]
+id = "daily-report"
+name = "生成日报"
+kind = "job"
+command = "node"
+args = ["report.mjs"]
+working_dir = "."
+night_policy = "defer"
+trigger = { type = "after_success", task = "inventory" }
+
+[tasks.job]
+precheck = "read_index"
+steps = ["build_report"]
+verify = "compare_totals"
