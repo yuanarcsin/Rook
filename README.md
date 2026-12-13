@@ -1,12 +1,12 @@
 # Rook
 
-**Windows 本地脚本控制台** · 在一个窗口里运行脚本、看实时输出、排查错误，随时重启或停止整组进程。
+**Windows 开源脚本控制台** · 在一个窗口里运行脚本、看实时输出、排查错误，随时重启或停止整组进程。
 
-[下载安装版](https://github.com/yuanarcsin/Rook/releases/download/v0.2.0/Rook_0.2.0_x64-setup.exe) · [下载便携版](https://github.com/yuanarcsin/Rook/releases/download/v0.2.0/Rook_0.2.0_x64-portable.zip) · [0.2.0 更新日志](CHANGELOG.md) · [使用示例](#使用示例)
+[下载安装版](https://github.com/yuanarcsin/Rook/releases/download/v0.2.1/Rook_0.2.1_x64-setup.exe) · [下载便携版](https://github.com/yuanarcsin/Rook/releases/download/v0.2.1/Rook_0.2.1_x64-portable.zip) · [0.2.1 更新日志](CHANGELOG.md) · [使用示例](#使用示例)
 
 https://github.com/user-attachments/assets/bef12542-6775-4cef-aab8-fca438be77cd
 
-[下载高清宣传片](https://github.com/yuanarcsin/Rook/releases/download/v0.2.0/Rook.mp4) · 36 秒 · 1080p
+[下载高清宣传片](https://github.com/yuanarcsin/Rook/releases/download/v0.2.1/Rook.mp4) · 36 秒 · 1080p
 
 ## 从一个脚本开始
 
@@ -33,10 +33,10 @@ https://github.com/user-attachments/assets/bef12542-6775-4cef-aab8-fca438be77cd
 - **便携版**请完整解压，保留 `Rook.exe` 同目录的 `WebView2Loader.dll` 和 `plugins`，然后双击 `Rook.exe`。
 - **升级前**先备份配置文件与数据目录里的 `state.json`，等重要任务完成后从托盘退出旧版。便携版请保留自己的 `Rook.toml`。新版首次保存时会将旧配置写为 v3，详见[迁移说明](CHANGELOG.md#从-010-升级)。
 
-当前版本需手动更新，安装包未签名。可在下载目录用 PowerShell 计算 SHA-256，与 [发布页的校验文件](https://github.com/yuanarcsin/Rook/releases/download/v0.2.0/SHA256SUMS.txt) 核对。
+当前版本需手动更新，安装包未签名。可在下载目录用 PowerShell 计算 SHA-256，与 [发布页的校验文件](https://github.com/yuanarcsin/Rook/releases/download/v0.2.1/SHA256SUMS.txt) 核对。
 
 ```powershell
-Get-FileHash .\Rook_0.2.0_x64-setup.exe -Algorithm SHA256
+Get-FileHash .\Rook_0.2.1_x64-setup.exe -Algorithm SHA256
 ```
 
 ## 使用示例
@@ -134,8 +134,16 @@ pnpm tauri build
 
 安装包生成在 `src-tauri/target/release/bundle/nsis/`。`pnpm tauri build --no-bundle` 可跳过安装器构建。
 
-## 限制与许可
+## 已知限制
 
 Rook 在当前登录会话中运行。按脚本提权尚未实现，`elevated` 字段不会改变权限。系统通知依赖与程序匹配的开始菜单快捷方式，应用内仍可查看通知。
 
-本项目采用 [PolyForm Noncommercial 1.0.0](LICENSE)。商业使用需另行授权，可通过 [Issues](https://github.com/yuanarcsin/Rook/issues) 联系维护者。提交 Pull Request 即表示同意以本项目许可证发布你的贡献。
+## 开源许可
+
+Copyright © 2026 Rook contributors
+
+自 0.2.1 起，Rook 采用 [GNU Affero General Public License v3.0](LICENSE)（`AGPL-3.0-only`）。允许商业使用和收费分发。分发受许可约束的修改版时，须按同一许可授权。分发二进制时，须按第 6 条提供对应源码。
+
+如果修改后的 Rook 支持用户通过网络远程交互，须按第 13 条向这些用户显著提供免费获取该版本对应源码的途径。完整条款见 [LICENSE](LICENSE)，第三方组件遵循各自的许可。
+
+[本版源码与构建说明](https://github.com/yuanarcsin/Rook/tree/v0.2.1) · [版权声明](NOTICE.txt)

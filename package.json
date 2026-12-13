@@ -1,6 +1,6 @@
 {
   "name": "rook",
-  "version": "0.2.0",
+  "version": "0.2.1",
   "private": true,
   "description": "Rook：本地脚本控制台",
   "type": "module",
@@ -21,7 +21,7 @@
     "tauri": "tauri",
     "tauri:dev": "tauri dev --config src-tauri/tauri.dev.conf.json -- -- --profile dev"
   },
-  "license": "SEE LICENSE IN LICENSE",
+  "license": "AGPL-3.0-only",
   "dependencies": {
     "@tauri-apps/api": "2.12.4"
   },

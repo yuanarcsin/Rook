@@ -1,0 +1,21 @@
+Rook · 本地脚本控制台
+Copyright (C) 2026 Rook contributors
+
+SPDX-License-Identifier: AGPL-3.0-only
+
+Rook is free software. You may redistribute it and/or modify it under
+the terms of the GNU Affero General Public License, version 3 only,
+as published by the Free Software Foundation.
+
+Rook is distributed in the hope that it will be useful, but WITHOUT
+ANY WARRANTY, including the implied warranties of MERCHANTABILITY
+or FITNESS FOR A PARTICULAR PURPOSE. See the GNU Affero General Public
+License for more details.
+
+A copy of the license accompanies this program. You can also find it at
+https://www.gnu.org/licenses/agpl-3.0.html
+
+Source code and build instructions for this release
+https://github.com/yuanarcsin/Rook/tree/v0.2.1
+
+Third-party components remain under their respective licenses.

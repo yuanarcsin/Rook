@@ -420,7 +420,7 @@ function cloneSnapshot(): Snapshot {
 
 let snapshot: Snapshot = {
   sequence: 0,
-  appVersion: "0.2.0",
+  appVersion: "0.2.1",
   configPath: CONFIG_PATH,
   configRevision: revision,
   dataDir: DATA_DIR,
@@ -886,7 +886,7 @@ function archiveFiles(taskId: string) {
 
 const eventLines: string[] = (() => {
   const events: [string, string, Record<string, string>][] = [
-    ["app.start", "Rook 启动", { version: "0.2.0" }],
+    ["app.start", "Rook 启动", { version: snapshot.appVersion }],
     ["config.loaded", "配置加载完成", { tasks: String(tasks.length) }],
     ["schedule.window_enter", "进入运行时段", { task: "ykt-gateway" }],
     ["task.start", "启动脚本", { task: "ykt-gateway", reason: "schedule_window" }],

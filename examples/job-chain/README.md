@@ -1,6 +1,6 @@
 # 本地数据源 → 采集清单 → 生成日报
 
-这个示例使用 Rook 0.2.0 的[配置文件](config.example.toml)（`version = 3`）演示两种编排关系。
+这个示例使用 Rook 0.2.1 的[配置文件](config.example.toml)（`version = 3`）演示两种编排关系。
 
 - 「采集清单」等待「本地数据源」的 HTTP 检查通过后才开始执行（`requires_ready`）。
 - 「生成日报」在「采集清单」验证成功后自动排队（`after_success`）。每份日报对应一次采集。
