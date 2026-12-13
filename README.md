@@ -4,7 +4,7 @@
 
 [下载安装版](https://github.com/yuanarcsin/Rook/releases/download/v0.2.0/Rook_0.2.0_x64-setup.exe) · [下载便携版](https://github.com/yuanarcsin/Rook/releases/download/v0.2.0/Rook_0.2.0_x64-portable.zip) · [0.2.0 更新日志](CHANGELOG.md) · [使用示例](#使用示例)
 
-https://github.com/user-attachments/assets/3bc24f21-04aa-4316-862c-9b1561da0cf4
+https://github.com/user-attachments/assets/bef12542-6775-4cef-aab8-fca438be77cd
 
 [下载高清宣传片](https://github.com/yuanarcsin/Rook/releases/download/v0.2.0/Rook.mp4) · 36 秒 · 1080p
 
